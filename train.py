@@ -1650,7 +1650,7 @@ def _swiglu_gemm_kernel(
     m_tile = 0
     n_tile = 0
     rows_e = 0
-    for e in tl.static_range(E):
+    for e in range(E):  # runtime loop: see _grouped_gemm_kernel
         end = tl.load(OFFS + e)
         n_rows = end - row_start
         n_m = tl.cdiv(n_rows, BLOCK_M)
@@ -1924,7 +1924,7 @@ def _swiglu_dgrad_kernel(
     m_tile = 0
     n_tile = 0
     rows_e = 0
-    for e in tl.static_range(E):
+    for e in range(E):  # runtime loop: see _grouped_gemm_kernel
         end = tl.load(OFFS + e)
         n_rows = end - row_start
         n_m = tl.cdiv(n_rows, BLOCK_M)
