@@ -1760,7 +1760,9 @@ def _grouped_gemm_kernel(
     m_tile = 0
     n_tile = 0
     rows_e = 0
-    for e in tl.static_range(E):
+    # runtime loop, not tl.static_range: torch.compile's analysis of the unrolled
+    # search grows steeply with E (16 experts: ~14 min of prewarm; 36 never finished)
+    for e in range(E):
         end = tl.load(OFFS + e)
         n_rows = end - row_start
         n_m = tl.cdiv(n_rows, BLOCK_M)
