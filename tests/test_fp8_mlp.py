@@ -35,8 +35,11 @@ class FP8MLPBlockTest(unittest.TestCase):
 
         fp8_step()  # prewarm: records amax under the initial scales
         self.assertTrue(bool((block.mlp.fp8_amax > 0).all()), block.mlp.fp8_amax)
+        self.assertEqual(train.fp8_unseeded_gradients(block), (False, False))  # not in use yet
         train.fp8_update_scales(block)
         self.assertTrue(bool((block.mlp.fp8_amax == 0).all()))
+        self.assertTrue(bool(block.mlp.fp8_seeded.all()))
+        self.assertEqual(train.fp8_unseeded_gradients(block), (False, False))
         out = fp8_step()
 
         x32 = h.float().requires_grad_(True)
@@ -51,6 +54,25 @@ class FP8MLPBlockTest(unittest.TestCase):
             err = ((a.float() - r).norm() / r.norm()).item()
             self.assertTrue(torch.isfinite(a).all(), name)
             self.assertLess(err, 0.12, f"{name}: rel err {err:.3e}")
+
+
+class FP8GradientSeedingTest(unittest.TestCase):
+    def test_unseeded_gradient_scales_are_reported(self):
+        # a fresh run: forward tensors seeded by the prewarm, gradients first seen later
+        mlp = train.MLP(256, 768)
+        self.assertEqual(train.fp8_unseeded_gradients(mlp), (False, False))  # block not in use
+        mlp.fp8_amax.copy_(torch.tensor([1.0, 2.0, 3.0, 0.0, 0.0]))  # prewarm, zero gradients
+        train.fp8_update_scales(mlp)
+        self.assertEqual(mlp.fp8_seeded.tolist(), [True, True, True, False, False])
+        self.assertEqual(mlp.fp8_scale[3:].tolist(), [1.0, 1.0])
+        self.assertEqual(train.fp8_unseeded_gradients(mlp), (True, False))  # waiting
+        mlp.fp8_amax.copy_(torch.tensor([1.0, 2.0, 3.0, 1e-7, 1e-6]))  # first real gradients
+        self.assertEqual(train.fp8_unseeded_gradients(mlp), (True, True))  # repeat this step
+        train.fp8_update_scales(mlp)
+        self.assertEqual(train.fp8_unseeded_gradients(mlp), (False, False))
+        # 12 binades below the largest power of two that fits 57344 / amax
+        self.assertEqual(mlp.fp8_scale[4].item(), 2.0 ** (35 - 12))
+        self.assertEqual(mlp.fp8_scale[0].item(), 2.0 ** (8 - 1))
 
 
 class FP8ExpertsTest(unittest.TestCase):

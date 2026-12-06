@@ -31,9 +31,23 @@
   when the scale has been set by it, cosine 0.99 (0.96-0.98 with 14 binades,
   which is why it is 12); ordinary steps unchanged (median cosine vs bf16
   0.989 either way); first step from a checkpoint, 4 of 32 gradient tensors
-  clipped -> none. Step 2 of a fresh run still quantizes gradients with
-  unseeded scales (the zero-initialized head gives the prewarm nothing to
-  measure) and flushes them; that is one step at the bottom of the warmup.
+  clipped -> none.
+- **First gradients of a fresh run**: the gradient scales could not be seeded
+  before training, because the LM head starts at zero and so the prewarm step
+  and step 1 send no gradient into the body (step 1 trains the head alone, in
+  bf16 too). Step 2 then quantized its MLP gradients at the initial unit
+  scale, where everything below 1.5e-5 is zero and `dy` peaks at 3e-9 to
+  4e-6: the MLP weights and post-attention gains got exactly zero gradient
+  and attention and the embedding 81-84% of theirs. The kernels record the
+  true amax even so, so the trainer now runs that one step twice: when a
+  backward pass has just recorded gradients for a block whose gradient scales
+  were never set (`fp8_unseeded_gradients`), it rolls the scales and repeats
+  the forward and backward before the optimizer step (ranks agree through one
+  small all-reduce on the steps where this is still pending; the log gets an
+  `fp8_seed_gradient_scales` event). Step-2 MLP gradients are now 0.99 of
+  bf16's norm, cosine 1.00, like every later step, for one extra forward and
+  backward per run. A resumed run's prewarm does see gradients, so nothing
+  repeats there.
 - **Result** (default 50M model, 1B tokens of `fineweb_1b`, one GB10 each, the
   same seed and batches):
 
@@ -53,9 +67,12 @@
   batches where it bites. On a second byte-level dataset (0.75B tokens, two
   nodes, two seeds) the 12-binade runs finished at 1.0976 and 1.0991 against
   bf16's 1.0974 and 1.0974. One run per arm throughout.
-- **MoE experts** use the same scale update: a 150-step 8x2 run has the same
-  training loss as the one-binade run to four decimals at steps 50 and 100
-  and 2.2488 vs 2.2481 at step 150.
+- **MoE experts** use the same scale update and the same repeated step: a
+  150-step 8x2 run has the same training loss as the one-binade run to four
+  decimals at steps 50 and 100 and 2.2488 vs 2.2481 at step 150.
+- **Tests**: the seeded flags and the repeat condition; a run killed at step
+  46 and resumed from the step-40 checkpoint reproduces steps 41-45 to four
+  decimals and does not repeat a step.
 
 ## 2026-12-05 — NorMuon (`--normuon`)
 

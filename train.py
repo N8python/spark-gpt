@@ -252,6 +252,7 @@ class MLP(nn.Module):
         # fp8 MLP state (see _FP8MLPBlock); per-rank, not checkpointed
         self.register_buffer("fp8_scale", torch.ones(5), persistent=False)
         self.register_buffer("fp8_amax", torch.zeros(5), persistent=False)
+        self.register_buffer("fp8_seeded", torch.zeros(5, dtype=torch.bool), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if _use_fused_swiglu(x):
@@ -919,7 +920,8 @@ FP8_MLP = False  # --fp8-mlp: dense MLPs and MoE experts keep activations/grads 
 #   4 = dy (gradient of the sub-block output, e5m2; quantized in registers).
 # Scales are delayed: each step quantizes with powers of two derived from the
 # previous step's amax, less a per-site headroom; the kernels record this step's
-# amax of the UNquantized values with atomic max. fp8_update_scales() rolls them.
+# amax of the UNquantized values with atomic max. fp8_update_scales() rolls them
+# and marks the slot seeded (fp8_seeded); until then its scale is the initial 1.
 # Headroom is how far (in binades) this step's values may exceed last step's amax
 # before they saturate. e4m3 spans ~17 binades, so the forward sites keep one.
 # e5m2 spans ~30 at the same relative precision in each, and gradients spike:
@@ -949,7 +951,24 @@ def fp8_update_scales(model: nn.Module) -> None:
             new = torch.exp2(torch.floor(torch.log2(fmax / m.fp8_amax.clamp(min=1e-30)))
                              - m.fp8_scale.new_tensor(FP8_HEADROOM_BINADES))
             m.fp8_scale.copy_(torch.where(m.fp8_amax > 0, new, m.fp8_scale))
+            m.fp8_seeded.logical_or_(m.fp8_amax > 0)
             m.fp8_amax.zero_()
+
+
+@torch.no_grad()
+def fp8_unseeded_gradients(model: nn.Module) -> tuple[bool, bool]:
+    """(waiting, recorded) over the fp8 blocks in use whose gradient scales were never set.
+
+    waiting: there are such blocks. recorded: one of them has a gradient amax recorded,
+    i.e. the backward pass that just ran quantized its gradients at the initial unit scale
+    (typically flushing all of them to zero) but did measure them."""
+    blocks = [m for m in model.modules() if isinstance(m, (MLP, Experts))]
+    if not blocks:
+        return False, False
+    seeded = torch.stack([m.fp8_seeded for m in blocks])
+    amax = torch.stack([m.fp8_amax for m in blocks])
+    unseeded = seeded[:, :3].any(1, keepdim=True) & ~seeded[:, 3:]
+    return bool(unseeded.any()), bool((unseeded & (amax[:, 3:] > 0)).any())
 
 
 def _fp8_quantize_weight(w: torch.Tensor):
@@ -2266,6 +2285,7 @@ class Experts(nn.Module):
         # fp8 expert state (see _FP8Experts); per-rank, not checkpointed
         self.register_buffer("fp8_scale", torch.ones(5), persistent=False)
         self.register_buffer("fp8_amax", torch.zeros(5), persistent=False)
+        self.register_buffer("fp8_seeded", torch.zeros(5, dtype=torch.bool), persistent=False)
 
     def forward(
         self,
@@ -4226,11 +4246,34 @@ def main() -> None:
     metrics_file = (run_dir / "metrics.jsonl").open(
         "a" if start_step else "w", encoding="utf-8") if is_main else None
 
+    # The fp8 gradient scales cannot be seeded before a fresh run starts: the LM head is
+    # zero, so the prewarm step and step 1 send no gradient into the body. The first step
+    # that does would quantize its MLP gradients at the initial unit scale and flush them
+    # all to zero, so it runs twice: the first pass only measures, the scales are rolled,
+    # and the second pass is the one the optimizer sees. (A resumed run's prewarm does
+    # see gradients, so this never triggers there.)
+    fp8_seeding = FP8_MLP and fp8_unseeded_gradients(raw_model)[0]
+
     for step, w in enumerate(remaining, start=start_step + 1):
         optimizer.zero_grad(set_to_none=True)
         loss_sum, local_step_tokens, global_step_tokens, router_stats = forward_backward(
             w, step_global_tokens[step - 1]
         )
+        if fp8_seeding:
+            flags = torch.tensor(fp8_unseeded_gradients(raw_model), device=device,
+                                 dtype=torch.float32)
+            if distributed:  # the ranks repeat the step together or not at all
+                dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+            fp8_seeding, fp8_recorded = (bool(f) for f in flags.tolist())
+            if fp8_recorded:
+                fp8_update_scales(raw_model)
+                optimizer.zero_grad(set_to_none=True)
+                loss_sum, local_step_tokens, global_step_tokens, router_stats = forward_backward(
+                    w, step_global_tokens[step - 1]
+                )
+                if is_main:
+                    print(json.dumps({"event": "fp8_seed_gradient_scales", "step": step}),
+                          flush=True)
         last_router_stats = router_stats
         optimizer.step()
         scheduler.step()
