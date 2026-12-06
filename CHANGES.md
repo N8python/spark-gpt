@@ -1,31 +1,38 @@
 # Changes
 
-## 2026-12-05 — AdamW beta2 is a flag, default 0.999 -> 0.99
+## 2026-12-05 — AdamW beta2 scales with the batch size (was hard-coded 0.999)
 
-- **`--adamw-beta2`** (default 0.99) sets the second-moment decay of the three
-  AdamW groups (embedding + gains, LM head, routers). It was hard-coded to
-  0.999. beta1 stays 0.9, and Muon is untouched.
-- **Why**: with beta2 0.999 the second-moment estimate remembers ~1000 steps.
-  At the 0.6B shape (two ranks, 98,304 tokens per step) that went unstable
-  mid-run, at Muon lr 4e-3 and again at 2e-3. A replay showed the order of
-  events: gradients on the final norm and LM head rose, the AdamW updates on
-  gains, embedding and head grew 20-50x within ~25 steps because the stale
-  second moment had not caught up, and only then did the Muon gradients spike.
-  The same run with beta2 0.99 trained cleanly to the end. At 5M the switch
-  made no measurable difference; at 50M it was only tested together with a
-  lower Muon lr, and that run came out slightly ahead.
-- **Other batch sizes**: the value that matters is the half-life in tokens, not
-  in steps. arXiv:2507.07101 holds it fixed by scaling
-  `beta2* = beta2 ** (B*/B)` from a baseline of 0.95 at batch size 512. The
-  paper does not give that baseline in tokens; taking it as 512 x 1024 (our
-  assumption) gives `beta2 = 0.95 ** (tokens_per_step / 524288)`: 0.9904 at
-  98,304 tokens per step (the default two-rank setup), 0.9952 at 49,152 (one
-  rank). The default is not derived from the batch size; pass the flag when
-  the tokens per step are far from ~100k.
+- **Default**: beta2 of the three AdamW groups (embedding + gains, LM head,
+  routers) is `0.99 ** (tokens_per_step / 98304)`, where `tokens_per_step` is
+  `--tokens-per-batch` times the number of ranks. That holds the second
+  moment's half-life at ~6.8M tokens whatever the batch size, the rule of
+  arXiv:2507.07101 (`beta2* = beta2 ** (B*/B)`), anchored on our own reference
+  point instead of the paper's baseline:
+
+  | tokens per step | beta2 |
+  |---|---|
+  | 49,152 (one rank, default batch) | 0.99499 |
+  | 98,304 (two ranks, default batch) | 0.99 |
+  | 196,608 | 0.9801 |
+
+  beta1 stays 0.9, and Muon is untouched.
+- **`--adamw-beta2`** pins a value and turns the scaling off.
+- **Why 0.99 at 98,304**: with the old 0.999 the second-moment estimate
+  remembers ~1000 steps. At the 0.6B shape (two ranks, 98,304 tokens per step)
+  that went unstable mid-run, at Muon lr 4e-3 and again at 2e-3. A replay
+  showed the order of events: gradients on the final norm and LM head rose,
+  the AdamW updates on gains, embedding and head grew 20-50x within ~25 steps
+  because the stale second moment had not caught up, and only then did the
+  Muon gradients spike. The same run with beta2 0.99 trained cleanly to the
+  end. At 5M the switch made no measurable difference; at 50M it was only
+  tested together with a lower Muon lr, and that run came out slightly ahead.
+  Only that one point is measured: the values at other batch sizes come from
+  the rule, not from runs.
 - **Resume**: the optimizer state carries its betas, so a checkpoint written
   before this change keeps training with 0.999 under `--resume`, and
   `--adamw-beta2` has no effect on a resumed run.
-- The run summary's `optimizer` block now records `adamw_beta2`.
+- The run summary's `optimizer` block records `adamw_beta2`,
+  `adamw_beta2_scaled` and `tokens_per_step`.
 
 ## 2026-10-04 — superword BPE, FineWeb caches, fused LM-head cross-entropy
 

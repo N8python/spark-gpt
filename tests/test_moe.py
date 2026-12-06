@@ -239,10 +239,22 @@ class InitializationOptimizerExportTest(unittest.TestCase):
             router_lr=None,
             weight_decay=0.01,
         )
-        optimizer, summary = train.build_optimizer(model, args)
-        self.assertEqual(summary["adamw_beta2"], 0.98)
+        optimizer, summary = train.build_optimizer(model, args, tokens_per_step=98304)
+        self.assertEqual(summary["adamw_beta2"], 0.98)  # a given value is pinned
+        self.assertFalse(summary["adamw_beta2_scaled"])
         for group in optimizer.param_groups[1:]:  # the three AdamW groups
             self.assertEqual(group["betas"], (0.9, 0.98))
+        # left unset, beta2 keeps the reference half-life in tokens
+        self.assertEqual(train.scaled_adamw_beta2(98304), 0.99)
+        args.adamw_beta2 = None
+        for tokens, expected in ((98304, 0.99), (49152, 0.99 ** 0.5), (196608, 0.99 ** 2)):
+            scaled, scaled_summary = train.build_optimizer(
+                model, args, tokens_per_step=tokens)
+            self.assertTrue(scaled_summary["adamw_beta2_scaled"])
+            self.assertEqual(scaled_summary["tokens_per_step"], tokens)
+            self.assertAlmostEqual(scaled_summary["adamw_beta2"], expected, places=12)
+            for group in scaled.param_groups[1:]:
+                self.assertEqual(group["betas"], (0.9, scaled_summary["adamw_beta2"]))
         expert_ids = {
             id(p) for name, p in model.named_parameters() if ".experts." in name
         }

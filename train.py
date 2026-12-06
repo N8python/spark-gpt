@@ -3055,9 +3055,24 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
         torch._foreach_addcdiv_(params, exp_avgs, denom, value=-(lr / (1 - beta1**t)))
 
 
-def build_optimizer(model: torch.nn.Module, args: argparse.Namespace):
+# AdamW beta2 reference point: 0.99 at 98,304 tokens per optimizer step (two
+# ranks at the default --tokens-per-batch), validated at the 0.6B shape.
+ADAMW_BETA2_REF = 0.99
+ADAMW_BETA2_REF_TOKENS = 2 * 49152
+
+
+def scaled_adamw_beta2(tokens_per_step: int) -> float:
+    """beta2 whose second-moment half-life, measured in tokens, equals the
+    reference's (arXiv:2507.07101: beta2* = beta2 ** (B*/B))."""
+    return ADAMW_BETA2_REF ** (tokens_per_step / ADAMW_BETA2_REF_TOKENS)
+
+
+def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
+                    tokens_per_step: int):
     """muP groups: Muon on 2-D body at base lr (width-invariant); AdamW on
-    embedding + gains at base lr and on lm_head at lr * base/width."""
+    embedding + gains at base lr and on lm_head at lr * base/width.
+    tokens_per_step (positions per rank x ranks) sets AdamW's beta2 unless
+    --adamw-beta2 pins it."""
     head_mult = args.mup_base_dim / args.model_dim
     muon_params, adamw_const, adamw_head, adamw_router = [], [], [], []
     for name, param in model.named_parameters():
@@ -3075,7 +3090,9 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace):
         else:
             muon_params.append(param)
     router_lr = args.router_lr if args.router_lr is not None else args.adamw_lr
-    betas = (0.9, args.adamw_beta2)
+    beta2 = (args.adamw_beta2 if args.adamw_beta2 is not None
+             else scaled_adamw_beta2(tokens_per_step))
+    betas = (0.9, beta2)
     optimizer = MuonAdamWHybrid([
         {"params": muon_params, "use_muon": True, "lr": args.muon_lr,
          "momentum": args.muon_momentum, "weight_decay": 0.0},
@@ -3088,7 +3105,9 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace):
     ])
     return optimizer, {
         "mode": "mup_muon_hybrid",
-        "adamw_beta2": args.adamw_beta2,
+        "adamw_beta2": beta2,
+        "adamw_beta2_scaled": args.adamw_beta2 is None,
+        "tokens_per_step": tokens_per_step,
         "head_lr_mult": head_mult,
         "router_lr": router_lr,
         "router_param_count": sum(p.numel() for p in adamw_router),
@@ -3516,11 +3535,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--adamw-lr", type=float, default=5e-4)
     p.add_argument(
-        "--adamw-beta2", type=float, default=0.99,
-        help="AdamW second-moment decay. Its memory is ~1/(1-beta2) optimizer "
-             "steps, so the right value depends on tokens per step: 0.99 suits "
-             "~100k (two ranks at the default --tokens-per-batch). 0.999, the old "
-             "default, destabilized the 0.6B shape",
+        "--adamw-beta2", type=float, default=None,
+        help="AdamW second-moment decay. Default: scaled to the tokens per "
+             "optimizer step (--tokens-per-batch x ranks) so that its half-life "
+             "in tokens matches 0.99 at 98,304 tokens per step, i.e. "
+             "0.99 ** (tokens_per_step / 98304). Pass a value to pin it",
     )
     p.add_argument(
         "--router-lr", type=float, default=None,
@@ -3606,7 +3625,7 @@ def main() -> None:
     args = parse_args()
     if args.attention_heads % args.kv_heads != 0:
         raise ValueError("--attention-heads must be divisible by --kv-heads")
-    if not 0.0 <= args.adamw_beta2 < 1.0:
+    if args.adamw_beta2 is not None and not 0.0 <= args.adamw_beta2 < 1.0:
         raise ValueError("--adamw-beta2 must be in [0, 1)")
     if args.ddp_timeout_seconds <= 0:
         raise ValueError("--ddp-timeout-seconds must be positive")
@@ -3798,7 +3817,8 @@ def main() -> None:
         if args.autotune_gemm:
             enable_triton_gemm_autotune()
         model = torch.compile(model, mode="default", dynamic=False)
-    optimizer, optimizer_summary = build_optimizer(model, args)
+    optimizer, optimizer_summary = build_optimizer(
+        model, args, tokens_per_step=window * world_size)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
         lr_lambda=lambda step: cosine_with_warmup(
