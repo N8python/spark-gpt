@@ -307,9 +307,10 @@ fp8 (e4m3 / e5m2, delayed per-tensor scaling, fp32 master weights, bf16
 validation): 50M 122.8k -> 140.4k tok/s (+14%), 0.6B 17.5k -> 19.6k (+12%),
 and ~25% less peak memory; MoE experts likewise (8x2 default 87.7k -> 95.3k,
 +9%). It changes numerics, so it is off by
-default; on a matched full 1B-token run it ended ahead of bf16 on held-out loss
-(0.7706 vs 0.7723) in 12% less training time, and the MoE default was ahead at
-every checkpoint of a 4,100-step run. Details in [CHANGES.md](CHANGES.md).
+default; on a matched full 1B-token run it tracks bf16 on held-out loss
+(0.7720 vs 0.7715) in 13% less training time. The gradient tensors keep 12
+binades of headroom under their delayed scales, so gradient spikes are stored
+rather than clipped. Details in [CHANGES.md](CHANGES.md).
 
 ## License
 

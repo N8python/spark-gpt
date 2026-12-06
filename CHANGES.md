@@ -1,5 +1,62 @@
 # Changes
 
+## 2026-12-06 — `--fp8-mlp`: 12 binades of headroom on the gradient tensors
+
+- **What was wrong**: the fp8 MLP's delayed scales (this step quantizes with
+  a power of two taken from the previous step's amax) left one binade of
+  headroom on every tensor. That is enough for the forward tensors (`h` goes
+  over range a few times per run, by at most 1.5x), but not for the two
+  gradient tensors (`d_gu`, `dy`): a single
+  batch can raise them by 10^3-10^4x in the low layers, and the stale scale
+  then saturates them. On a two-node 50M byte-level run, one such batch at
+  step 106 was over range by 87-4866x; against a bf16 backward pass on the
+  same weights and batch, the MLP weight gradients of layers 0-6 came out at
+  6-33% of the true norm (cosine 0.74-0.92), while everything outside the MLP
+  path was right. Milder clips happened 200-370 times per rank in the first
+  400 steps, nearly all on the gradient tensors, and the first step after loading a checkpoint clipped too (the
+  prewarm step records amax under unit scales). The kernels themselves are
+  exact: every stored tensor and output, recomputed from the same fp8
+  operands with bf16 GEMMs, agrees to rounding at every step, spike included.
+- **Fix**: `FP8_HEADROOM_BINADES` is now per tensor, `(1, 1, 1, 12, 12)`.
+  e5m2 spans ~30 binades with the same relative precision in each, so
+  storing the gradients 11 binades lower costs nothing until values reach
+  the bottom of the range: an element is lost only if it is ~2^18 below the
+  previous step's largest. Same kernels and the same delayed update, so the
+  speed is unchanged (215k tok/s per rank either way on the two-node run). A
+  same-step scale would also work but needs a second pass over `d_gu`, which
+  the kernel writes once, already in e5m2.
+- **Measured** (same two-node run, real kernels): gradient-tensor clip events
+  over 400 steps 200-370 -> 0 and 1 per rank; MLP gradients at the step-106
+  spike 0.98-0.99 of the bf16 norm, cosine 1.00; the step after the spike,
+  when the scale has been set by it, cosine 0.99 (0.96-0.98 with 14 binades,
+  which is why it is 12); ordinary steps unchanged (median cosine vs bf16
+  0.989 either way); first step from a checkpoint, 4 of 32 gradient tensors
+  clipped -> none. Step 2 of a fresh run still quantizes gradients with
+  unseeded scales (the zero-initialized head gives the prewarm nothing to
+  measure) and flushes them; that is one step at the bottom of the warmup.
+- **Result** (default 50M model, 1B tokens of `fineweb_1b`, one GB10 each, the
+  same seed and batches):
+
+  | step | 5,165 | 10,330 | 15,495 | 19,627 | final |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | bf16 val | 0.8817 | 0.8217 | 0.7876 | 0.7732 | 0.7715 |
+  | `--fp8-mlp`, 1 binade (before) | 0.8805 | 0.8203 | 0.7861 | 0.7720 | 0.7703 |
+  | `--fp8-mlp`, 12 binades (now) | 0.8821 | 0.8220 | 0.7879 | 0.7737 | 0.7720 |
+
+  With 12 binades fp8 tracks bf16 (within 0.0005 from step 5,165 on) in 12.7%
+  less time (7,262 s vs 8,320 s). With one binade it was ahead of bf16 at all
+  20 validation points, by 0.0012-0.0022 from step 4,132 on, as in the
+  2026-10-01 entry below, whose reading holds up: the stale scale was acting
+  as elementwise gradient clipping. That small gain is given up on purpose.
+  The point of the flag is bf16's training at fp8's speed, and the same
+  clipping distorts the MLP gradients by up to an order of magnitude on the
+  batches where it bites. On a second byte-level dataset (0.75B tokens, two
+  nodes, two seeds) the 12-binade runs finished at 1.0976 and 1.0991 against
+  bf16's 1.0974 and 1.0974. One run per arm throughout.
+- **MoE experts** use the same scale update: a 150-step 8x2 run has the same
+  training loss as the one-binade run to four decimals at steps 50 and 100
+  and 2.2488 vs 2.2481 at step 150.
+
 ## 2026-12-05 — NorMuon (`--normuon`)
 
 - **`--normuon`** (off by default) turns the Muon groups' update into NorMuon's

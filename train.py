@@ -918,10 +918,16 @@ FP8_MLP = False  # --fp8-mlp: dense MLPs and MoE experts keep activations/grads 
 #   2 = h (SwiGLU output, e4m3),    3 = d_gu (its gradient, e5m2),
 #   4 = dy (gradient of the sub-block output, e5m2; quantized in registers).
 # Scales are delayed: each step quantizes with powers of two derived from the
-# previous step's amax (one binade of headroom); the kernels record this step's
+# previous step's amax, less a per-site headroom; the kernels record this step's
 # amax of the UNquantized values with atomic max. fp8_update_scales() rolls them.
+# Headroom is how far (in binades) this step's values may exceed last step's amax
+# before they saturate. e4m3 spans ~17 binades, so the forward sites keep one.
+# e5m2 spans ~30 at the same relative precision in each, and gradients spike:
+# one batch can raise d_gu / dy by 10^3-10^4x in the low layers, which one binade
+# clipped to a fraction of the true gradient. Twelve stores spikes up to 4096x
+# unclipped; more starts to underflow the step after a spike (scale set by it).
 FP8_SITE_MAX = (448.0, 448.0, 448.0, 57344.0, 57344.0)
-FP8_HEADROOM_BINADES = 1
+FP8_HEADROOM_BINADES = (1, 1, 1, 12, 12)
 
 
 def _use_fp8_mlp(block, h: torch.Tensor) -> bool:
@@ -941,7 +947,7 @@ def fp8_update_scales(model: nn.Module) -> None:
         if isinstance(m, (MLP, Experts)):
             fmax = m.fp8_scale.new_tensor(FP8_SITE_MAX)
             new = torch.exp2(torch.floor(torch.log2(fmax / m.fp8_amax.clamp(min=1e-30)))
-                             - FP8_HEADROOM_BINADES)
+                             - m.fp8_scale.new_tensor(FP8_HEADROOM_BINADES))
             m.fp8_scale.copy_(torch.where(m.fp8_amax > 0, new, m.fp8_scale))
             m.fp8_amax.zero_()
 
