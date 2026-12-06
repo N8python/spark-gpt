@@ -1,5 +1,42 @@
 # Changes
 
+## 2026-12-05 — NorMuon (`--normuon`)
+
+- **`--normuon`** (off by default) turns the Muon groups' update into NorMuon's
+  (arXiv:2510.05491). After Newton-Schulz, each row of the orthogonalized
+  update (one output neuron) is divided by the square root of a running mean
+  square of that row's past updates (`--normuon-beta2`, default 0.95), and the
+  matrix is then scaled back to the Frobenius norm it had before. The step is
+  therefore exactly as large as Muon's, so `--muon-lr` and the aspect-ratio
+  factor mean what they did; only the split of the step across neurons
+  changes. That norm restore follows modded-nanogpt rather than the paper's
+  `0.2 * lr * sqrt(m * n)`, and it makes a bias correction of the
+  zero-initialized average unnecessary (a uniform factor cancels). Rows are
+  always the parameter's rows, as in the paper.
+- **Fused path**: Muon writes its update to the parameters inside the last
+  Newton-Schulz product. NorMuon cannot, because a row's scale depends on the
+  whole row, but it needs only one more pass over the matrices:
+  1. the last product stores the orthogonalized stack and, in the same
+     epilogue, each tile's sums of squares along the parameter-row axis
+     (every program owns its slots: no atomics, so the reduction is
+     deterministic and DDP ranks stay bit-identical);
+  2. the running average, the row scales and both Frobenius norms come from
+     those row sums alone (`||O||^2 = sum_i sq_i`,
+     `||scaled O||^2 = sum_i scale_i^2 sq_i`), a few operations on
+     (matrices, rows) tables;
+  3. `_row_scaled_update` reads the bf16 stack once and applies
+     `p += -lr * scale[row] * O` to the fp32 parameters.
+
+  Optimizer step on the default 50M shape (GB10): Muon 16.6 ms, NorMuon
+  17.9 ms; with the last step done by torch ops instead, 21.2 ms. The apply
+  kernel's tile size makes no difference (it is bandwidth bound).
+- **State**: one fp32 value per row (`row_ms`), kept per parameter in the
+  optimizer state, so `--save-every` / `--resume` carry it. A Muon checkpoint
+  resumed with `--normuon` starts the average from zero.
+- **Tests**: the fused path against an independent fp32 implementation, fused
+  against torch apply, bit-identical repeats, the same step norm as Muon,
+  all-zero gradients (unused experts) and a state-dict round trip.
+
 ## 2026-12-05 — AdamW beta2 scales with the batch size (was hard-coded 0.999)
 
 - **Default**: beta2 of the three AdamW groups (embedding + gains, LM head,

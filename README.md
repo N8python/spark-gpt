@@ -33,6 +33,9 @@ config system.
   size: its half-life in tokens is held at that of 0.99 at 98,304 tokens per
   optimizer step (two ranks at the default `--tokens-per-batch`), so one rank
   gets 0.995. `--adamw-beta2` pins a value instead.
+- **NorMuon** (`--normuon`, off by default): the Muon update with every row
+  (neuron) scaled by the inverse running RMS of its own past updates, at the
+  same overall step size. Fused like Muon's update; see `CHANGES.md`.
 - **Whole-document varlen packing**: documents are never cut across training
   batches. Every batch still has exactly `--tokens-per-batch` positions — one
   static shape and one `torch.compile` graph — with unused tail positions filled

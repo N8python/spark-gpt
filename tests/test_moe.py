@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 import tempfile
 import unittest
@@ -236,6 +237,8 @@ class InitializationOptimizerExportTest(unittest.TestCase):
             muon_momentum=0.95,
             adamw_lr=5e-4,
             adamw_beta2=0.98,
+            normuon=False,
+            normuon_beta2=0.95,
             router_lr=None,
             weight_decay=0.01,
         )
@@ -362,6 +365,103 @@ class CudaGroupedMMTest(unittest.TestCase):
 
         for f, r in zip(run(True), run(False)):
             torch.testing.assert_close(f, r, rtol=0.0, atol=0.0)
+
+    @staticmethod
+    def _normuon_run(shapes, steps, *, normuon=True, fused=True, zero=()):
+        """Parameters after `steps` optimizer steps on fixed random gradients."""
+        torch.manual_seed(1)
+        params = [torch.nn.Parameter(torch.randn(*s_, device="cuda")) for s_ in shapes]
+        opt = train.MuonAdamWHybrid(
+            [{"params": params, "use_muon": True, "lr": 0.02, "normuon": normuon}])
+        if not fused:  # apply the row-scaled update with torch ops instead
+            update = opt._normuon_update
+            opt._normuon_update = (
+                lambda group, items, batch_sizes, stacked, lr, fusable:
+                update(group, items, batch_sizes, stacked, lr, False))
+        for _ in range(steps):
+            for i, p_ in enumerate(params):
+                p_.grad = torch.zeros_like(p_) if i in zero else torch.randn_like(p_)
+            opt.step()
+        return [p_.detach().clone() for p_ in params], opt
+
+    def test_normuon_matches_reference(self):
+        """Fused NorMuon == an independent fp32 implementation of the algorithm."""
+        shapes = ((1536, 512), (512, 768), (512, 512), (2, 256, 512))
+        steps, lr, momentum, beta2 = 3, 0.02, 0.95, 0.95
+        actual, _ = self._normuon_run(shapes, steps)
+
+        torch.manual_seed(1)
+        params = [torch.randn(*s_, device="cuda") for s_ in shapes]
+        bufs = [torch.zeros_like(p_) for p_ in params]
+        seconds = [torch.zeros(*p_.shape[:-1], device="cuda") for p_ in params]
+        for _ in range(steps):
+            grads = [torch.randn_like(p_) for p_ in params]
+            for p_, g, buf, second in zip(params, grads, bufs, seconds):
+                buf.lerp_(g, 1 - momentum)
+                staged = torch.lerp(g, buf, momentum).to(torch.bfloat16)
+                ortho = train._newtonschulz5_batched(
+                    staged.reshape(-1, *staged.shape[-2:]).clone()
+                ).reshape(staged.shape).double()
+                second.lerp_(ortho.square().mean(dim=-1).float(), 1 - beta2)
+                scaled = ortho / second.double().sqrt().unsqueeze(-1)
+                scaled *= (ortho.norm(dim=(-2, -1), keepdim=True)
+                           / scaled.norm(dim=(-2, -1), keepdim=True))
+                rows, cols = p_.shape[-2:]
+                p_.sub_((lr * max(1, rows / cols) ** 0.5 * scaled).float())
+        for a_, e_ in zip(actual, params):
+            torch.testing.assert_close(a_, e_, rtol=1e-5, atol=1e-6)
+
+    def test_normuon_fused_apply_matches_torch_apply(self):
+        shapes = ((1536, 512), (512, 768), (2, 256, 512))
+        fused, _ = self._normuon_run(shapes, 2, fused=True)
+        plain, _ = self._normuon_run(shapes, 2, fused=False)
+        for f, r in zip(fused, plain):
+            torch.testing.assert_close(f, r, rtol=1e-6, atol=1e-7)
+
+    def test_normuon_is_deterministic_and_keeps_muon_step_size(self):
+        shapes = ((1536, 512), (512, 768), (2, 256, 512))
+        first, _ = self._normuon_run(shapes, 2)
+        again, _ = self._normuon_run(shapes, 2)
+        for f, r in zip(first, again):  # ranks must stay bit-identical under DDP
+            torch.testing.assert_close(f, r, rtol=0.0, atol=0.0)
+
+        torch.manual_seed(1)
+        start = [torch.randn(*s_, device="cuda") for s_ in shapes]
+        nor, _ = self._normuon_run(shapes, 1)
+        muon, _ = self._normuon_run(shapes, 1, normuon=False)
+        for s_, n_, m_ in zip(start, nor, muon):
+            step_nor = (n_ - s_).norm(dim=(-2, -1))
+            step_muon = (m_ - s_).norm(dim=(-2, -1))
+            torch.testing.assert_close(step_nor, step_muon, rtol=2e-3, atol=0.0)
+            # every row takes the same size step on the first update
+            row_norms = (n_ - s_).norm(dim=-1)
+            torch.testing.assert_close(
+                row_norms, row_norms.mean(dim=-1, keepdim=True).expand_as(row_norms),
+                rtol=2e-2, atol=0.0)
+
+    def test_normuon_zero_gradient_and_state_roundtrip(self):
+        shapes = ((512, 768), (2, 256, 512))
+        torch.manual_seed(1)
+        start = [torch.randn(*s_, device="cuda") for s_ in shapes]
+        params, opt = self._normuon_run(shapes, 2, zero=(1,))
+        torch.testing.assert_close(params[1], start[1], rtol=0.0, atol=0.0)
+        self.assertTrue(all(torch.isfinite(p_).all() for p_ in params))
+
+        # a reloaded optimizer continues exactly like the original
+        live = list(opt.param_groups[0]["params"])
+        twins = [torch.nn.Parameter(p_.detach().clone()) for p_ in live]
+        twin_opt = train.MuonAdamWHybrid(
+            [{"params": twins, "use_muon": True, "lr": 0.02, "normuon": True}])
+        # (a deep copy, as torch.load would give: load_state_dict keeps tensors)
+        twin_opt.load_state_dict(copy.deepcopy(opt.state_dict()))
+        for p_, t_ in zip(live, twins):
+            p_.grad = torch.randn_like(p_)
+            t_.grad = p_.grad.clone()
+        opt.step()
+        twin_opt.step()
+        for p_, t_ in zip(live, twins):
+            torch.testing.assert_close(p_.detach(), t_.detach(), rtol=0.0, atol=0.0)
+        self.assertEqual(tuple(opt.state[live[1]]["row_ms"].shape), (2, 256))
 
     def test_output_scatter_matches_inverse_gather(self):
         torch.manual_seed(0)

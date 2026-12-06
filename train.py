@@ -2756,8 +2756,8 @@ if triton is not None:
     def _bmm_epilogue_kernel(
         A, B, C, Out, M, N, K,
         sab, sam, sak, sbb, sbk, sbn, scb, scm, scn, sob, som, son,
-        alpha, beta, P_PTRS, spm, spn, neg_lr,
-        HAS_C: tl.constexpr, UPDATE: tl.constexpr,
+        alpha, beta, P_PTRS, spm, spn, neg_lr, SQ, sqb, sqt,
+        HAS_C: tl.constexpr, UPDATE: tl.constexpr, ROWSQ: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
         GROUP_M: tl.constexpr,
     ):
@@ -2765,7 +2765,12 @@ if triton is not None:
         arbitrary strides, tiles must divide M/N/K (checked by the caller).
         With UPDATE, Out is not written: the result, rounded to Out's dtype as it
         would be stored, is applied to an fp32 parameter instead, P[b] += neg_lr *
-        result, P[b] at address P_PTRS[b] with element strides (spm, spn)."""
+        result, P[b] at address P_PTRS[b] with element strides (spm, spn).
+        With ROWSQ, each tile also stores the sums of squares of its (rounded)
+        result along one axis: ROWSQ=1 sums over the tile's columns into
+        SQ[b, pid_n, rows], ROWSQ=2 sums over its rows into SQ[b, pid_m, cols].
+        Every program owns its SQ slots, so there are no atomics and the caller's
+        reduction over the tile axis is deterministic."""
         pid = tl.program_id(0)
         bid = tl.program_id(1)
         num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -2800,6 +2805,49 @@ if triton is not None:
         else:
             out_ptrs = Out + bid * sob + rm[:, None] * som + rn[None, :] * son
             tl.store(out_ptrs, acc.to(Out.dtype.element_ty))
+        if ROWSQ == 1:
+            r = acc.to(Out.dtype.element_ty).to(tl.float32)
+            tl.store(SQ + bid * sqb + pid_n * sqt + rm, tl.sum(r * r, axis=1))
+        if ROWSQ == 2:
+            r = acc.to(Out.dtype.element_ty).to(tl.float32)
+            tl.store(SQ + bid * sqb + pid_m * sqt + rn, tl.sum(r * r, axis=0))
+
+
+if triton is not None:
+
+    @triton.jit
+    def _row_scaled_update_kernel(
+        O, S, P_PTRS, R, C, sob, sor, soc, neg_lr,
+        BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr,
+    ):
+        """P[b] += neg_lr * S[b, row] * O[b]: O is a (B, R, C) stack with
+        arbitrary strides, S a contiguous fp32 (B, R) table of per-row scales,
+        P[b] a contiguous fp32 (R, C) parameter at address P_PTRS[b]."""
+        pid_r = tl.program_id(0)
+        pid_c = tl.program_id(1)
+        bid = tl.program_id(2)
+        rr = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        rc = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        row_mask = rr < R
+        mask = row_mask[:, None] & (rc[None, :] < C)
+        o = tl.load(O + bid * sob + rr[:, None] * sor + rc[None, :] * soc,
+                    mask=mask, other=0.0).to(tl.float32)
+        scale = tl.load(S + bid * R + rr, mask=row_mask, other=0.0)
+        p_base = tl.load(P_PTRS + bid).to(tl.pointer_type(tl.float32))
+        p_ptrs = p_base + rr[:, None] * C + rc[None, :]
+        p = tl.load(p_ptrs, mask=mask, other=0.0)
+        tl.store(p_ptrs, p + neg_lr * (scale[:, None] * o), mask=mask)
+
+
+def _row_scaled_update(ortho, scale, p_ptrs, neg_lr: float) -> None:
+    """One pass over the orthogonalized stack: every parameter row gets its own
+    step size (NorMuon). Reads bf16 ortho once, reads and writes fp32 params."""
+    batch, rows, cols = ortho.shape
+    grid = (triton.cdiv(rows, 64), triton.cdiv(cols, 128), batch)
+    _row_scaled_update_kernel[grid](
+        ortho, scale, p_ptrs, rows, cols, *ortho.stride(), float(neg_lr),
+        BLOCK_R=64, BLOCK_C=128, num_warps=8,
+    )
 
 
 if triton is not None:
@@ -2848,12 +2896,14 @@ def _bmm_epilogue_supported(rows: int, cols: int) -> bool:
     return triton is not None and rows % 128 == 0 and cols % 64 == 0
 
 
-def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None):
+def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, rowsq=0):
     """out = alpha * bmm(A, B) + beta * C with a fixed, shape-derived tile
     config.  No autotuning: every DDP rank must pick the same kernel so the
     Muon updates stay bit-identical across ranks. update = (param pointer
     table (B,) int64, row stride, col stride, -lr): apply the result (rounded
-    to out's dtype) to fp32 parameters instead of writing out."""
+    to out's dtype) to fp32 parameters instead of writing out.
+    rowsq = 1 / 2: also return the fp32 sums of squares of out along its last /
+    second-to-last axis, shape (B, m) / (B, n), gathered in the same pass."""
     batch, m, k = A.shape
     n = B.shape[-1]
     block_n = 256 if n % 256 == 0 else 128
@@ -2864,19 +2914,26 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None):
         strides_c = C.stride()
     grid = ((m // 128) * (n // block_n), batch)
     p_ptrs, spm, spn, neg_lr = update if update is not None else (out, 0, 0, 0.0)
+    if rowsq:  # one slot per (tile along the summed axis, entry of the kept axis)
+        tiles, kept = (n // block_n, m) if rowsq == 1 else (m // 128, n)
+        sq = torch.empty((batch, tiles, kept), device=out.device, dtype=torch.float32)
+    else:
+        sq, tiles, kept = out, 0, 0
     _bmm_epilogue_kernel[grid](
         A, B, C, out, m, n, k,
         *A.stride(), *B.stride(), *strides_c, *out.stride(),
         float(alpha), float(beta), p_ptrs, spm, spn, float(neg_lr),
-        HAS_C=C is not out, UPDATE=update is not None,
+        sq, tiles * kept, kept,
+        HAS_C=C is not out, UPDATE=update is not None, ROWSQ=rowsq,
         BLOCK_M=128, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
         num_warps=8 if block_n == 256 else 4,
         num_stages=3 if block_n == 256 else 4,
     )
-    return out
+    return (out, sq.sum(dim=1)) if rowsq else out
 
 
-def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None):
+def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
+                           row_sq: bool = False):
     """Orthogonalize a (B, r, c) stack of same-shape matrices (one bmm chain
     per iteration -- the step is kernel-launch-bound on GB10 otherwise).
 
@@ -2894,7 +2951,12 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None):
     update = (param pointer table, neg_lr): on the Triton path the last product
     is applied straight to the fp32 parameters (p += neg_lr * result, see
     _bmm_epilogue) and nothing is returned; callers check the return value.
+
+    row_sq=True (NorMuon) returns (result, sq): sq is the fp32 (B, r) sum of
+    squares of every row of the result, gathered inside the last product on the
+    Triton path, or None on the cuBLAS path (the caller then computes it).
     """
+    sq = None
     a, b, c = (3.4445, -4.7750, 2.0315)
     transpose_needed = X.shape[-2] > X.shape[-1]
     if transpose_needed:
@@ -2918,7 +2980,12 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None):
                 _bmm_epilogue(B, X, next_X, C=X, alpha=1.0, beta=a,
                               update=(p_ptrs, spm, spn, neg_lr))
                 return None
-            _bmm_epilogue(B, X, next_X, C=X, alpha=1.0, beta=a)
+            if row_sq and i == steps - 1:
+                # the result's rows are this product's columns when transposed
+                _, sq = _bmm_epilogue(B, X, next_X, C=X, alpha=1.0, beta=a,
+                                      rowsq=2 if transpose_needed else 1)
+            else:
+                _bmm_epilogue(B, X, next_X, C=X, alpha=1.0, beta=a)
         else:
             torch.bmm(X, X.mT, out=A)
             torch.baddbmm(A, A, A, beta=b, alpha=c, out=B)
@@ -2926,18 +2993,24 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None):
         X, next_X = next_X, X
     if transpose_needed:
         X = X.mT
-    return X
+    return (X, sq) if row_sq else X
 
 
 class MuonAdamWHybrid(torch.optim.Optimizer):
     """Muon groups (use_muon=True; 2-D matrices, NO weight decay) + AdamW
     groups, in one optimizer so a single LRScheduler drives both (per-group
-    ratios are preserved -- schedulers scale each group from its initial_lr)."""
+    ratios are preserved -- schedulers scale each group from its initial_lr).
+    normuon=True on a Muon group turns its update into NorMuon's."""
 
     def __init__(self, param_groups):
         defaults = dict(lr=1e-4, weight_decay=0.0, use_muon=False, momentum=0.95,
-                        nesterov=True, ns_steps=5, betas=(0.9, 0.99), eps=1e-8)
+                        nesterov=True, ns_steps=5, betas=(0.9, 0.99), eps=1e-8,
+                        normuon=False, normuon_beta2=0.95)
         super().__init__(param_groups, defaults)
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict)
+        self.__dict__.pop("_row_ms_cache", None)  # the loaded state replaced the stacks
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -3008,9 +3081,13 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                 offset += batch_size
             # aspect-ratio factor; also what makes Muon lr width-invariant
             lr = group["lr"] * max(1, rows / cols) ** 0.5
+            fusable = stacked.is_cuda and all(
+                p.dtype == torch.float32 and p.is_contiguous() for p, _, _ in items)
+            if group["normuon"]:
+                self._normuon_update(group, items, batch_sizes, stacked, lr, fusable)
+                continue
             update = None
-            if stacked.is_cuda and all(p.dtype == torch.float32 and p.is_contiguous()
-                                       for p, _, _ in items):
+            if fusable:
                 update = (self._param_ptrs(items, batch_sizes), -lr, (cols, 1))
             ortho = _newtonschulz5_batched(stacked, steps=group["ns_steps"], update=update)
             if ortho is None:  # applied to the parameters in the last NS product
@@ -3024,6 +3101,64 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                 ortho_updates,
                 alpha=-lr,
             )
+
+    def _row_ms(self, items, batch_sizes, rows):
+        """(B, rows) fp32 running mean square of every row's orthogonalized
+        update, for one stack of same-shape matrices. state[p]["row_ms"] is each
+        parameter's slice of it (a view, so checkpoints carry it per parameter);
+        the stack is rebuilt from those slices after a load_state_dict."""
+        cache = self.__dict__.setdefault("_row_ms_cache", {})
+        key = tuple(id(p) for p, _, _ in items)
+        stack = cache.get(key)
+        if stack is None:
+            device = items[0][0].device
+            parts = []
+            for (p, _, _), batch_size in zip(items, batch_sizes):
+                part = self.state[p].get("row_ms")
+                if part is None:
+                    part = torch.zeros((batch_size, rows), device=device,
+                                       dtype=torch.float32)
+                parts.append(part)
+            stack = torch.cat(parts)
+            offset = 0
+            for (p, _, _), batch_size in zip(items, batch_sizes):
+                self.state[p]["row_ms"] = stack[offset : offset + batch_size]
+                offset += batch_size
+            cache[key] = stack
+        return stack
+
+    def _normuon_update(self, group, items, batch_sizes, stacked, lr, fusable):
+        """NorMuon (arXiv:2510.05491): divide every row (neuron) of the
+        orthogonalized update by the running RMS of that row's past updates,
+        then restore each matrix's Frobenius norm, so the step keeps Muon's
+        size and only its split across rows changes.
+
+        The row sums of squares come out of the last Newton-Schulz product, and
+        both norms follow from them (||O||^2 = sum_i sq_i, ||scaled O||^2 =
+        sum_i scale_i^2 sq_i), so the matrices are touched once more only: a
+        single pass that applies row-scaled O to the parameters."""
+        rows, cols = stacked.shape[-2:]
+        ortho, row_sq = _newtonschulz5_batched(
+            stacked, steps=group["ns_steps"], row_sq=True)
+        if row_sq is None:
+            row_sq = ortho.float().square().sum(dim=-1)
+        row_ms = self._row_ms(items, batch_sizes, rows)
+        row_ms.lerp_(row_sq / cols, 1 - group["normuon_beta2"])
+        # A uniform factor on row_ms cancels in the norm restore below, so the
+        # zero-initialized average needs no bias correction.
+        scale = row_ms.clamp_min(1e-20).rsqrt_()
+        scaled_sq = (scale.square() * row_sq).sum(dim=-1, keepdim=True)
+        # an all-zero update (unused expert) keeps scale * O = 0 instead of NaN
+        scale *= (row_sq.sum(dim=-1, keepdim=True) / scaled_sq.clamp_min(1e-30)).sqrt_()
+        if fusable and triton is not None:
+            _row_scaled_update(ortho, scale, self._param_ptrs(items, batch_sizes), -lr)
+            return
+        updates = ortho.float() * scale.unsqueeze(-1)
+        if items[0][0].ndim == 2:
+            updates = list(updates.unbind(0))
+        else:
+            updates = list(updates.split(batch_sizes, dim=0))
+        torch._foreach_add_([p for p, _, _ in items], updates, alpha=-lr)
 
     def _adamw_group(self, group):
         beta1, beta2 = group["betas"]
@@ -3095,7 +3230,8 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
     betas = (0.9, beta2)
     optimizer = MuonAdamWHybrid([
         {"params": muon_params, "use_muon": True, "lr": args.muon_lr,
-         "momentum": args.muon_momentum, "weight_decay": 0.0},
+         "momentum": args.muon_momentum, "weight_decay": 0.0,
+         "normuon": args.normuon, "normuon_beta2": args.normuon_beta2},
         {"params": adamw_const, "use_muon": False, "lr": args.adamw_lr,
          "weight_decay": args.weight_decay, "betas": betas},
         {"params": adamw_head, "use_muon": False, "lr": args.adamw_lr * head_mult,
@@ -3105,6 +3241,8 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
     ])
     return optimizer, {
         "mode": "mup_muon_hybrid",
+        "normuon": args.normuon,
+        "normuon_beta2": args.normuon_beta2 if args.normuon else None,
         "adamw_beta2": beta2,
         "adamw_beta2_scaled": args.adamw_beta2 is None,
         "tokens_per_step": tokens_per_step,
@@ -3533,6 +3671,15 @@ def parse_args() -> argparse.Namespace:
     # optimization (4e-3 verified optimal across widths, 2026-07-01)
     p.add_argument("--muon-lr", type=float, default=4e-3)
     p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument(
+        "--normuon", action=argparse.BooleanOptionalAction, default=False,
+        help="NorMuon (arXiv:2510.05491): scale every row of the orthogonalized "
+             "Muon update by the inverse running RMS of that row's updates, then "
+             "restore the matrix's norm (same step size, evened out across "
+             "neurons)",
+    )
+    p.add_argument("--normuon-beta2", type=float, default=0.95,
+                   help="decay of NorMuon's per-row running mean square")
     p.add_argument("--adamw-lr", type=float, default=5e-4)
     p.add_argument(
         "--adamw-beta2", type=float, default=None,
@@ -3625,6 +3772,8 @@ def main() -> None:
     args = parse_args()
     if args.attention_heads % args.kv_heads != 0:
         raise ValueError("--attention-heads must be divisible by --kv-heads")
+    if not 0.0 <= args.normuon_beta2 < 1.0:
+        raise ValueError("--normuon-beta2 must be in [0, 1)")
     if args.adamw_beta2 is not None and not 0.0 <= args.adamw_beta2 < 1.0:
         raise ValueError("--adamw-beta2 must be in [0, 1)")
     if args.ddp_timeout_seconds <= 0:
