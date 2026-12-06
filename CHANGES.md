@@ -30,6 +30,20 @@
   Optimizer step on the default 50M shape (GB10): Muon 16.6 ms, NorMuon
   17.9 ms; with the last step done by torch ops instead, 21.2 ms. The apply
   kernel's tile size makes no difference (it is bandwidth bound).
+- **Result** (default 50M model, 1B tokens of `fineweb_1b`, one GB10 each, the
+  same seed and batches, this revision, `--normuon` the only difference):
+
+  | | Muon | NorMuon |
+  |---|---|---|
+  | final val loss | 0.7715 | 0.7658 |
+  | final val bpb | 1.1140 | 1.1058 |
+  | real tokens/s | 120.2k | 120.5k |
+
+  NorMuon is ahead at all 20 validation points, by 0.005-0.007 from step
+  ~2,000 on, and on every logged training step after that. It reaches Muon's
+  loss 6-8% sooner mid-run and Muon's final loss at step ~18,070 of 20,644
+  (12.5% fewer steps). No end-to-end slowdown is measurable. One seed per arm,
+  and NorMuon ran with Muon's hyperparameters unchanged, as in the paper.
 - **State**: one fp32 value per row (`row_ms`), kept per parameter in the
   optimizer state, so `--save-every` / `--resume` carry it. A Muon checkpoint
   resumed with `--normuon` starts the average from zero.
