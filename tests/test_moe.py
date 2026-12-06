@@ -235,10 +235,14 @@ class InitializationOptimizerExportTest(unittest.TestCase):
             muon_lr=4e-3,
             muon_momentum=0.95,
             adamw_lr=5e-4,
+            adamw_beta2=0.98,
             router_lr=None,
             weight_decay=0.01,
         )
         optimizer, summary = train.build_optimizer(model, args)
+        self.assertEqual(summary["adamw_beta2"], 0.98)
+        for group in optimizer.param_groups[1:]:  # the three AdamW groups
+            self.assertEqual(group["betas"], (0.9, 0.98))
         expert_ids = {
             id(p) for name, p in model.named_parameters() if ".experts." in name
         }

@@ -2936,7 +2936,7 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
 
     def __init__(self, param_groups):
         defaults = dict(lr=1e-4, weight_decay=0.0, use_muon=False, momentum=0.95,
-                        nesterov=True, ns_steps=5, betas=(0.9, 0.999), eps=1e-8)
+                        nesterov=True, ns_steps=5, betas=(0.9, 0.99), eps=1e-8)
         super().__init__(param_groups, defaults)
 
     @torch.no_grad()
@@ -3075,18 +3075,20 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace):
         else:
             muon_params.append(param)
     router_lr = args.router_lr if args.router_lr is not None else args.adamw_lr
+    betas = (0.9, args.adamw_beta2)
     optimizer = MuonAdamWHybrid([
         {"params": muon_params, "use_muon": True, "lr": args.muon_lr,
          "momentum": args.muon_momentum, "weight_decay": 0.0},
         {"params": adamw_const, "use_muon": False, "lr": args.adamw_lr,
-         "weight_decay": args.weight_decay},
+         "weight_decay": args.weight_decay, "betas": betas},
         {"params": adamw_head, "use_muon": False, "lr": args.adamw_lr * head_mult,
-         "weight_decay": args.weight_decay},
+         "weight_decay": args.weight_decay, "betas": betas},
         {"params": adamw_router, "use_muon": False, "lr": router_lr,
-         "weight_decay": 0.0},
+         "weight_decay": 0.0, "betas": betas},
     ])
     return optimizer, {
         "mode": "mup_muon_hybrid",
+        "adamw_beta2": args.adamw_beta2,
         "head_lr_mult": head_mult,
         "router_lr": router_lr,
         "router_param_count": sum(p.numel() for p in adamw_router),
@@ -3514,6 +3516,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--adamw-lr", type=float, default=5e-4)
     p.add_argument(
+        "--adamw-beta2", type=float, default=0.99,
+        help="AdamW second-moment decay. Its memory is ~1/(1-beta2) optimizer "
+             "steps, so the right value depends on tokens per step: 0.99 suits "
+             "~100k (two ranks at the default --tokens-per-batch). 0.999, the old "
+             "default, destabilized the 0.6B shape",
+    )
+    p.add_argument(
         "--router-lr", type=float, default=None,
         help="router AdamW learning rate (default: --adamw-lr; no weight decay)",
     )
@@ -3597,6 +3606,8 @@ def main() -> None:
     args = parse_args()
     if args.attention_heads % args.kv_heads != 0:
         raise ValueError("--attention-heads must be divisible by --kv-heads")
+    if not 0.0 <= args.adamw_beta2 < 1.0:
+        raise ValueError("--adamw-beta2 must be in [0, 1)")
     if args.ddp_timeout_seconds <= 0:
         raise ValueError("--ddp-timeout-seconds must be positive")
     if args.wandb_finish_timeout_seconds <= 0:

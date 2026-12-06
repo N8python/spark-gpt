@@ -29,7 +29,9 @@ config system.
   width 256 and verified optimal at 512 and 1024.
 - **Muon/AdamW hybrid optimizer**: Muon (Newton–Schulz orthogonalized momentum)
   on 2-D body and per-expert 3-D matrices, AdamW on embeddings/head/gains and
-  routers (with no router weight decay).
+  routers (with no router weight decay). AdamW's second-moment decay is
+  `--adamw-beta2` (default 0.99, chosen for ~100k tokens per optimizer step;
+  see `CHANGES.md` before changing the batch size by a large factor).
 - **Whole-document varlen packing**: documents are never cut across training
   batches. Every batch still has exactly `--tokens-per-batch` positions — one
   static shape and one `torch.compile` graph — with unused tail positions filled
