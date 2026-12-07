@@ -134,6 +134,40 @@ class TritonAttentionTest(unittest.TestCase):
             err_f = ((theirs.float() - r).norm() / r.norm()).item()
             self.assertLess(err_t, 1.5 * err_f + 1e-3, f"{name}: triton {err_t:.2e} vs flash-attn {err_f:.2e}")
 
+    def test_packed_active_tile_attention_matches_3d_grid(self):
+        if train.triton is None or not torch.cuda.is_available():
+            self.skipTest("CUDA + triton are required")
+        import numpy as np
+        torch.manual_seed(7)
+        seg_lens = [300, 1, 457, 129, 64, 113, 1000]
+        total, hq, hkv, d = sum(seg_lens), 4, 2, 128
+        cu_np = np.array([0] + np.cumsum(seg_lens).tolist(), dtype=np.int32)
+        cu = torch.from_numpy(cu_np).cuda()
+        tseq_np, tblk_np = train._build_attention_tiles_np(cu_np, 128)
+        tiles = (torch.from_numpy(tseq_np).cuda(), torch.from_numpy(tblk_np).cuda())
+        qkv = torch.randn(total, (hq + 2 * hkv) * d, device="cuda", dtype=torch.bfloat16)
+        pos = torch.cat([torch.arange(n) for n in seg_lens]).cuda()
+        qw, kw = torch.ones(d, device="cuda"), torch.ones(d, device="cuda")
+        cos = torch.randn(1024, d, device="cuda")
+        sin = torch.randn(1024, d, device="cuda")
+        rs = torch.ones(total, device="cuda")
+        q, k, rstd = train._qk_norm_rope_fwd(qkv, qw, kw, cos, sin, pos, hq, hkv, 1e-6)
+        dout = torch.randn_like(q)
+        vc = (hq + hkv) * d
+        o1, l1 = train._triton_attention_fwd(q, k, qkv, vc, cu, 1000, d ** -0.5)
+        o2, l2 = train._triton_attention_fwd(q, k, qkv, vc, cu, 1000, d ** -0.5, attn_tiles=tiles)
+        dqkv1, dqkv2 = torch.empty_like(qkv), torch.empty_like(qkv)
+        dwq1, dwk1 = train._triton_attention_bwd(
+            dout, q, k, qkv, vc, o1, l1, cu, 1000, d ** -0.5, None, dqkv1, vc,
+            qk_norm=(qkv, rstd, qw, kw, cos, sin, pos), row_scale=rs)
+        dwq2, dwk2 = train._triton_attention_bwd(
+            dout, q, k, qkv, vc, o2, l2, cu, 1000, d ** -0.5, None, dqkv2, vc,
+            qk_norm=(qkv, rstd, qw, kw, cos, sin, pos), row_scale=rs, attn_tiles=tiles)
+        self.assertTrue(torch.equal(o1, o2))
+        self.assertTrue(torch.equal(dqkv1, dqkv2))
+        torch.testing.assert_close(dwq1, dwq2, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dwk1, dwk2, rtol=1e-4, atol=1e-4)
+
 
 class NormQKVAttentionTest(unittest.TestCase):
     def test_fused_norm_qkv_block_tracks_fp32_reference(self):

@@ -629,6 +629,30 @@ class FusedNormMLPTest(unittest.TestCase):
                 self.assertLess(err_f, 1.5 * err_b + 1e-3,
                                 f"hidden {hidden} {name}: fused {err_f:.2e} vs unfused {err_b:.2e}")
 
+    def test_fused_adamw_matches_foreach_reference(self):
+        if not torch.cuda.is_available() or not hasattr(torch, "_fused_adamw_"):
+            self.skipTest("CUDA + torch._fused_adamw_ are required")
+        torch.manual_seed(0)
+        p_fused = torch.nn.Parameter(torch.randn(512, 256, device="cuda"))
+        p_ref = p_fused.detach().clone()
+        m_ref = torch.zeros_like(p_ref)
+        v_ref = torch.zeros_like(p_ref)
+        beta1, beta2, lr, wd, eps = 0.9, 0.99, 5e-4, 0.01, 1e-8
+        opt = train.MuonAdamWHybrid([{
+            "params": [p_fused], "use_muon": False, "lr": lr,
+            "betas": (beta1, beta2), "weight_decay": wd, "eps": eps,
+        }])
+        for t in range(1, 6):
+            g = torch.randn_like(p_ref)
+            p_fused.grad = g.clone()
+            opt.step()
+            m_ref.mul_(beta1).add_(g, alpha=1 - beta1)
+            v_ref.mul_(beta2).addcmul_(g, g, value=1 - beta2)
+            p_ref.mul_(1 - lr * wd)
+            denom = v_ref.div(1 - beta2 ** t).sqrt_().add_(eps)
+            p_ref.addcdiv_(m_ref, denom, value=-(lr / (1 - beta1 ** t)))
+        torch.testing.assert_close(p_fused.detach(), p_ref, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

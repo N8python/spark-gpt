@@ -1,5 +1,60 @@
 # Changes
 
+## 2026-12-07 — Multi-node DDP, optimizer, wide-MLP, and BPE-32k kernel speedups
+
+`nsys` kernel traces across two GB10s (50M dense bf16 / `--fp8-mlp` / BPE-32k,
+50M MoE 8x2, and 0.6B dense bf16) turned up seven recipe-preserving wins:
+
+1. **Wide-model dense SwiGLU backward (`D > 512`, `SWIGLU_FUSED_BWD_MAX_D = 512`).**
+   At hidden 1024 (`I = 3072`), the fused-prologue SwiGLU backward kernels
+   recomputed `sigmoid(g)` 12x per token (8x in dgrad, 4x in wgrad: 22.7
+   ms/layer). Materializing `rstd * d_gu` once in `_swiglu_bwd_mat_kernel`
+   (6.98 ms) and running cuBLAS `dgrad`/`wgrad` (6.72 + 5.68 ms) drops it to
+   19.38 ms/layer (**-115 ms/step** end-to-end on 0.6B, identical rounding;
+   hidden 512 keeps the fused-prologue path).
+2. **Fused `_norm_qkv_qk_rope_fwd_kernel`.** Because `BLOCK_N = 128 = head_dim`,
+   each `n_tile` in `_norm_qkv_fwd_kernel` owns a complete head in registers.
+   Running Q/K RMSNorm + rotate-half RoPE in the epilogue (`BLOCK_M=64,
+   BLOCK_K=32, num_warps=4`) eliminates re-reading Q/K out of `qkv` (-4.4
+   ms/step on 50M, -6.0 ms/step on 0.6B).
+3. **Overlapped ZeRO-1 sharded Muon & NorMuon (`--shard-muon`, default on).**
+   Each DDP rank owns momentum (`v` and NorMuon `row_ms`) and Newton-Schulz for
+   its shard of each matrix-shape group, writes its bf16 orthogonalized updates
+   while applying its local shard in `_bmm_epilogue_kernel`, overlaps
+   `batch_isend_irecv` / `all_gather_into_tensor` across shape groups, and
+   applies peer updates via `_apply_bf16_update_kernel` / `_row_scaled_update`.
+   Bit-identical to replicated Muon (and within 1 fp32 ULP for NorMuon),
+   bit-identical across ranks, and halves Muon momentum VRAM (-3 ms 50M, -12 ms
+   MoE 8x2, -37 ms 0.6B).
+4. **Fused AdamW (`torch._fused_adamw_`)** in `MuonAdamWHybrid._adamw_group`:
+   replaces 9 `_foreach_*` passes over `embed_tokens` + `lm_head` on CUDA fp32
+   (3.18x faster AdamW on BPE-32k: 13.7 -> 4.3 ms at 50M, 27.2 -> 8.7 ms at
+   0.6B).
+5. **Single-loop packed active-tile Triton attention** for sparse-grid batches
+   (auto-enabled when active tiles < 55% of the 3-D `(cdiv(max_seqlen, 128),
+   n_seq)` grid, e.g. BPE-32k where 84-87% of CTAs were empty and writing zero
+   `DWQ`/`DWK` rows): bit-exact `out`/`dqkv`, -2.8 ms/step on 50M BPE-32k and
+   -9.6 ms/step on 0.6B BPE-32k.
+6. **LM-head `_LinearCrossEntropy`**: `exp2`/`log2`, early-return on ignored
+   rows, vocab-adaptive `BLOCK_V` (`8192` for BPE-32k, `512` for bytes), and
+   in-place `dw.add_(torch.mm(...))` (-5.7 ms/step on 50M BPE-32k).
+7. **DDP & host overhead**: `gradient_as_bucket_view=True` (eliminates 202 MB
+   to 1.76 GB/step D2D bucket copies), double-buffered pinned H2D staging in
+   `batch_for`, and batched `fp8_update_scales` with cached device constants
+   (24.3x faster, removes 32 H2D syncs/step). Paired with dual-rail CX7 RDMA
+   (`NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1`, 13.7 -> 23.0 GB/s busbw).
+
+2-node end-to-end throughput (`alice` + `bob`, 98,304 tok/step, matched seeds
+and schedules):
+
+| Workload | `4c6ddd8` (1-HCA) | Now (2-HCA) | Gain | Loss (before -> now) | Peak mem |
+| --- | ---: | ---: | ---: | :---: | :---: |
+| 50M dense bf16 (80 steps) | 235.4k (417.5 ms) | **247.3k (397.5 ms)** | **+5.1%** | 2.9404 -> 2.9413 | 12.53 -> 12.44 GiB |
+| 50M dense `--fp8-mlp` (60 steps) | 265.5k (370.3 ms) | **280.9k (349.9 ms)** | **+5.8%** | 3.0962 -> 3.0958 | 9.51 -> 9.41 GiB |
+| 50M dense BPE-32k (60 steps) | 183.6k (535.5 ms) | **198.5k (495.3 ms)** | **+8.1%** | 9.1860 -> 9.1859 | 13.71 -> 13.62 GiB |
+| 50M MoE 8x2 (60 steps) | 166.3k (591.2 ms) | **174.3k (563.9 ms)** | **+4.8%** | 3.1223 -> 3.1227 | 17.96 -> 17.85 GiB |
+| 0.6B dense bf16 (25 steps) | 33.21k (2,960 ms) | **35.28k (2,787 ms)** | **+6.2%** | 3.6082 -> 3.6083 | 58.82 -> 58.81 GiB |
+
 ## 2026-12-06 — `--fp8-mlp`: 12 binades of headroom on the gradient tensors
 
 - **What was wrong**: the fp8 MLP's delayed scales (this step quantizes with

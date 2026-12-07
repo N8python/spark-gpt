@@ -209,7 +209,7 @@ class Attention(nn.Module):
         rotate_half = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
         return x * cos.to(x.dtype)[:, None, :] + rotate_half * sin.to(x.dtype)[:, None, :]
 
-    def forward(self, x, rope, cu_seqlens, max_seqlen):
+    def forward(self, x, rope, cu_seqlens, max_seqlen, attn_tiles=None):
         # rope = (cos, sin, cos_table, sin_table, position_ids): the per-token
         # rows for the unfused path, the fp32 tables + positions for the fused one.
         cos, sin, cos_table, sin_table, position_ids = rope
@@ -219,7 +219,7 @@ class Attention(nn.Module):
             out = _QKNormRoPEAttention.apply(
                 qkv, self.q_norm.weight, self.k_norm.weight, cos_table, sin_table,
                 position_ids, cu_seqlens, max_seqlen, self.n_heads, self.n_kv_heads,
-                self.q_norm.eps,
+                self.q_norm.eps, attn_tiles,
             )
             return self.o_proj(out.reshape(total, self.n_heads * self.head_dim))
         q, k, v = qkv.split(
@@ -234,13 +234,13 @@ class Attention(nn.Module):
         out = _varlen_attention(q, k, v, cu_seqlens, max_seqlen)
         return self.o_proj(out.reshape(total, self.n_heads * self.head_dim))
 
-    def forward_with_norm(self, x, norm, rope, cu_seqlens, max_seqlen):
+    def forward_with_norm(self, x, norm, rope, cu_seqlens, max_seqlen, attn_tiles=None):
         """x + self(norm(x)) as one _NormQKVAttention (norm folded into qkv_proj)."""
         _, _, cos_table, sin_table, position_ids = rope
         return _NormQKVAttention.apply(
             x, norm.weight, self.qkv_proj.weight, self.q_norm.weight, self.k_norm.weight,
             self.o_proj.weight, cos_table, sin_table, position_ids, cu_seqlens, max_seqlen,
-            self.n_heads, self.n_kv_heads, norm.eps, self.q_norm.eps,
+            self.n_heads, self.n_kv_heads, norm.eps, self.q_norm.eps, attn_tiles,
         )
 
 
@@ -609,7 +609,173 @@ def _attn_bwd_dq_kernel(Q, K, V, O, DO, LSE, DELTA, DQ, CU, stride_v, v_col,
         tl.store(DQ + rm[:, None] * (HQ * D) + h * D + rd[None, :], dqb, mask=qmask[:, None])
 
 
-def _triton_attention_fwd(q, k, v_src, v_col, cu_seqlens, max_seqlen, scale):
+@triton.jit
+def _attn_fwd_packed_kernel(Q, K, V, O, LSE, CU, TSEQ, TBLK, stride_v, v_col,
+                            SM_SCALE: tl.constexpr, HQ: tl.constexpr, HKV: tl.constexpr,
+                            D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Single-loop packed active-tile variant of _attn_fwd_kernel: eliminates
+    empty CTAs when max_seqlen >> mean doc length (e.g. BPE-32k)."""
+    tid = tl.program_id(0)
+    h = tl.program_id(1)
+    seq = tl.load(TSEQ + tid)
+    mb = tl.load(TBLK + tid)
+    start = tl.load(CU + seq)
+    end = tl.load(CU + seq + 1)
+    q_lo = start + mb * BLOCK_M
+    hk = h // (HQ // HKV)
+    rm = q_lo + tl.arange(0, BLOCK_M)
+    rd = tl.arange(0, D)
+    rn0 = tl.arange(0, BLOCK_N)
+    qmask = rm < end
+    q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    m_i = tl.full((BLOCK_M,), float("-inf"), tl.float32)
+    l_i = tl.zeros((BLOCK_M,), tl.float32)
+    acc = tl.zeros((BLOCK_M, D), tl.float32)
+    qk_scale = SM_SCALE * 1.4426950408889634
+    for n0 in range(start, tl.minimum(q_lo + BLOCK_M, end), BLOCK_N):
+        rn = n0 + rn0
+        kmask = rn < end
+        k = tl.load(K + rn[None, :] * (HKV * D) + hk * D + rd[:, None], mask=kmask[None, :], other=0.0)
+        s = tl.dot(q, k) * qk_scale
+        s = tl.where((rm[:, None] >= rn[None, :]) & kmask[None, :], s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.exp2(m_i - m_new)
+        p = tl.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        v = tl.load(V + v_col + rn[:, None] * stride_v + hk * D + rd[None, :], mask=kmask[:, None],
+                    other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+        m_i = m_new
+    tl.store(O + rm[:, None] * (HQ * D) + h * D + rd[None, :], (acc / l_i[:, None]).to(tl.bfloat16),
+             mask=qmask[:, None])
+    tl.store(LSE + rm * HQ + h, m_i + tl.log2(l_i), mask=qmask)
+
+
+@triton.jit
+def _attn_bwd_dkdv_packed_kernel(Q, K, V, DO, LSE, DELTA, DK, CU, TSEQ, TBLK, stride_v, v_col,
+                                 stride_dk, dk_col, dv_col, X, RSTD, KW, COS, SIN, POS, DWK, RS,
+                                 SM_SCALE: tl.constexpr, HQ: tl.constexpr, HKV: tl.constexpr,
+                                 D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                                 FUSE_QK: tl.constexpr, SCALE_ROWS: tl.constexpr):
+    """Packed active-tile variant of _attn_bwd_dkdv_kernel (no empty CTAs / DWK zero-writes)."""
+    HALF: tl.constexpr = D // 2
+    tid = tl.program_id(0)
+    hk = tl.program_id(1)
+    rh = tl.arange(0, HALF)
+    pidx = tid * HKV + hk
+    seq = tl.load(TSEQ + tid)
+    nb = tl.load(TBLK + tid)
+    start = tl.load(CU + seq)
+    end = tl.load(CU + seq + 1)
+    k_lo = start + nb * BLOCK_N
+    rn = k_lo + tl.arange(0, BLOCK_N)
+    rd = tl.arange(0, D)
+    rm0 = tl.arange(0, BLOCK_M)
+    kmask = rn < end
+    k = tl.load(K + rn[:, None] * (HKV * D) + hk * D + rd[None, :], mask=kmask[:, None], other=0.0)
+    v = tl.load(V + v_col + rn[:, None] * stride_v + hk * D + rd[None, :], mask=kmask[:, None], other=0.0)
+    dk = tl.zeros((BLOCK_N, D), tl.float32)
+    dv = tl.zeros((BLOCK_N, D), tl.float32)
+    qk_scale = SM_SCALE * 1.4426950408889634
+    G: tl.constexpr = HQ // HKV
+    m_start = start + ((k_lo - start) // BLOCK_M) * BLOCK_M
+    for g in tl.static_range(G):
+        h = hk * G + g
+        for m0 in range(m_start, end, BLOCK_M):
+            rm = m0 + rm0
+            qmask = rm < end
+            q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+            do = tl.load(DO + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+            lse = tl.load(LSE + rm * HQ + h, mask=qmask, other=0.0)
+            dl = tl.load(DELTA + rm * HQ + h, mask=qmask, other=0.0)
+            pt = tl.exp2(tl.dot(k, tl.trans(q)) * qk_scale - lse[None, :])
+            pt = tl.where((rm[None, :] >= rn[:, None]) & qmask[None, :], pt, 0.0)
+            dv = tl.dot(pt.to(tl.bfloat16), do, dv)
+            dst = pt * (tl.dot(v, tl.trans(do)) - dl[None, :])
+            dk = tl.dot(dst.to(tl.bfloat16), q, dk)
+    dkb = (dk * SM_SCALE).to(tl.bfloat16)
+    if FUSE_QK:
+        g1, g2 = tl.split(tl.permute(tl.reshape(dkb.to(tl.float32), (BLOCK_N, 2, HALF)), (0, 2, 1)))
+        p1, p2 = _qk_norm_rope_bwd_tile(
+            g1, g2, X, (HQ + 2 * HKV) * D, (HQ + hk) * D,
+            RSTD, HQ + HKV, HQ + hk, KW, COS, SIN, POS, rn, kmask,
+            DK, stride_dk, dk_col + hk * D, RS, HALF=HALF, D=D, SCALE_ROWS=SCALE_ROWS)
+        tl.store(DWK + pidx * D + rh, p1)
+        tl.store(DWK + pidx * D + HALF + rh, p2)
+    else:
+        tl.store(DK + dk_col + rn[:, None] * stride_dk + hk * D + rd[None, :], dkb, mask=kmask[:, None])
+    if SCALE_ROWS:
+        dv = dv * tl.load(RS + rn, mask=kmask, other=0.0)[:, None]
+    tl.store(DK + dv_col + rn[:, None] * stride_dk + hk * D + rd[None, :], dv.to(tl.bfloat16),
+             mask=kmask[:, None])
+
+
+@triton.jit
+def _attn_bwd_dq_packed_kernel(Q, K, V, O, DO, LSE, DELTA, DQ, CU, TSEQ, TBLK, stride_v, v_col,
+                               X, RSTD, QW, COS, SIN, POS, DWQ, RS, SM_SCALE: tl.constexpr,
+                               HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr,
+                               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSE_QK: tl.constexpr,
+                               SCALE_ROWS: tl.constexpr):
+    """Packed active-tile variant of _attn_bwd_dq_kernel (no empty CTAs / DWQ zero-writes)."""
+    HALF: tl.constexpr = D // 2
+    tid = tl.program_id(0)
+    h = tl.program_id(1)
+    rh = tl.arange(0, HALF)
+    pidx = tid * HQ + h
+    seq = tl.load(TSEQ + tid)
+    mb = tl.load(TBLK + tid)
+    start = tl.load(CU + seq)
+    end = tl.load(CU + seq + 1)
+    q_lo = start + mb * BLOCK_M
+    hk = h // (HQ // HKV)
+    rm = q_lo + tl.arange(0, BLOCK_M)
+    rd = tl.arange(0, D)
+    rn0 = tl.arange(0, BLOCK_N)
+    qmask = rm < end
+    q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    do = tl.load(DO + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    lse = tl.load(LSE + rm * HQ + h, mask=qmask, other=0.0)
+    o = tl.load(O + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    dl = tl.sum(o.to(tl.float32) * do.to(tl.float32), 1)
+    tl.store(DELTA + rm * HQ + h, dl, mask=qmask)
+    dq = tl.zeros((BLOCK_M, D), tl.float32)
+    qk_scale = SM_SCALE * 1.4426950408889634
+    for n0 in range(start, tl.minimum(q_lo + BLOCK_M, end), BLOCK_N):
+        rn = n0 + rn0
+        kmask = rn < end
+        k = tl.load(K + rn[:, None] * (HKV * D) + hk * D + rd[None, :], mask=kmask[:, None], other=0.0)
+        v = tl.load(V + v_col + rn[:, None] * stride_v + hk * D + rd[None, :], mask=kmask[:, None],
+                    other=0.0)
+        p = tl.exp2(tl.dot(q, tl.trans(k)) * qk_scale - lse[:, None])
+        p = tl.where((rm[:, None] >= rn[None, :]) & kmask[None, :], p, 0.0)
+        ds = p * (tl.dot(do, tl.trans(v)) - dl[:, None])
+        dq = tl.dot(ds.to(tl.bfloat16), k, dq)
+    dqb = (dq * SM_SCALE).to(tl.bfloat16)
+    if FUSE_QK:
+        g1, g2 = tl.split(tl.permute(tl.reshape(dqb.to(tl.float32), (BLOCK_M, 2, HALF)), (0, 2, 1)))
+        p1, p2 = _qk_norm_rope_bwd_tile(
+            g1, g2, X, (HQ + 2 * HKV) * D, h * D,
+            RSTD, HQ + HKV, h, QW, COS, SIN, POS, rm, qmask,
+            DQ, (HQ + 2 * HKV) * D, h * D, RS, HALF=HALF, D=D, SCALE_ROWS=SCALE_ROWS)
+        tl.store(DWQ + pidx * D + rh, p1)
+        tl.store(DWQ + pidx * D + HALF + rh, p2)
+    else:
+        tl.store(DQ + rm[:, None] * (HQ * D) + h * D + rd[None, :], dqb, mask=qmask[:, None])
+
+
+def _build_attention_tiles_np(cu: np.ndarray, block_size: int = 128) -> tuple[np.ndarray, np.ndarray]:
+    """Pack active (seq_idx, block_idx) tiles in (seq, blk) L2-preserving order."""
+    lens = np.diff(cu)
+    n_blks = (lens + (block_size - 1)) // block_size
+    total_tiles = int(n_blks.sum())
+    tseq = np.repeat(np.arange(len(lens), dtype=np.int32), n_blks)
+    # Per-segment 0..n_blks[s]-1 without a Python inner loop
+    starts = np.cumsum(n_blks) - n_blks
+    tblk = (np.arange(total_tiles, dtype=np.int32) - np.repeat(starts.astype(np.int32), n_blks))
+    return tseq, tblk
+
+
+def _triton_attention_fwd(q, k, v_src, v_col, cu_seqlens, max_seqlen, scale, attn_tiles=None):
     """q (T, Hq, D), k (T, Hkv, D) contiguous; v is columns [v_col, v_col + Hkv*D)
     of the contiguous 2-D v_src (e.g. qkv). Kernels get whole tensors plus offsets,
     never views: inductor clones the base of any view a user kernel touches.
@@ -617,14 +783,21 @@ def _triton_attention_fwd(q, k, v_src, v_col, cu_seqlens, max_seqlen, scale):
     total, n_heads, head_dim = q.shape
     out = torch.empty_like(q)
     lse = torch.empty(total, n_heads, device=q.device, dtype=torch.float32)
-    _attn_fwd_kernel[(triton.cdiv(max_seqlen, 128), cu_seqlens.shape[0] - 1, n_heads)](
-        q, k, v_src, out, lse, cu_seqlens, v_src.stride(0), v_col, SM_SCALE=scale, HQ=n_heads,
-        HKV=k.shape[1], D=head_dim, BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
+    if attn_tiles is not None:
+        tseq, tblk = attn_tiles
+        _attn_fwd_packed_kernel[(tseq.shape[0], n_heads)](
+            q, k, v_src, out, lse, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
+            SM_SCALE=scale, HQ=n_heads, HKV=k.shape[1], D=head_dim,
+            BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
+    else:
+        _attn_fwd_kernel[(triton.cdiv(max_seqlen, 128), cu_seqlens.shape[0] - 1, n_heads)](
+            q, k, v_src, out, lse, cu_seqlens, v_src.stride(0), v_col, SM_SCALE=scale, HQ=n_heads,
+            HKV=k.shape[1], D=head_dim, BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
     return out, lse
 
 
 def _triton_attention_bwd(dout, q, k, v_src, v_col, out, lse, cu_seqlens, max_seqlen, scale,
-                          dk, dv_dst, dv_col, qk_norm=None, row_scale=None):
+                          dk, dv_dst, dv_col, qk_norm=None, row_scale=None, attn_tiles=None):
     """dv lands in columns [dv_col, dv_col + Hkv*D) of the contiguous 2-D dv_dst
     (e.g. dqkv). Unfused (dk=None): dk lands in dv_dst's columns [0, Hkv*D) and dq
     is returned. With qk_norm = (qkv, rstd, q_w, k_w, cos_table, sin_table,
@@ -638,12 +811,21 @@ def _triton_attention_bwd(dout, q, k, v_src, v_col, out, lse, cu_seqlens, max_se
     dev = q.device
     delta = torch.empty(total, n_heads, device=dev, dtype=torch.float32)
     fuse = qk_norm is not None
-    grid_kv = (triton.cdiv(max_seqlen, 128), n_seq, n_kv)
-    grid_q = (triton.cdiv(max_seqlen, 128), n_seq, n_heads)
+    packed = attn_tiles is not None
+    if packed:
+        tseq, tblk = attn_tiles
+        n_tiles = tseq.shape[0]
+        dwk_rows = n_tiles * n_kv
+        dwq_rows = n_tiles * n_heads
+    else:
+        grid_kv = (triton.cdiv(max_seqlen, 128), n_seq, n_kv)
+        grid_q = (triton.cdiv(max_seqlen, 128), n_seq, n_heads)
+        dwk_rows = grid_kv[0] * n_seq * n_kv
+        dwq_rows = grid_q[0] * n_seq * n_heads
     if fuse:
         qkv, rstd, q_w, k_w, cos_table, sin_table, position_ids = qk_norm
-        dwk = torch.empty(grid_kv[0] * n_seq * n_kv, head_dim, device=dev, dtype=torch.float32)
-        dwq = torch.empty(grid_q[0] * n_seq * n_heads, head_dim, device=dev, dtype=torch.float32)
+        dwk = torch.empty(dwk_rows, head_dim, device=dev, dtype=torch.float32)
+        dwq = torch.empty(dwq_rows, head_dim, device=dev, dtype=torch.float32)
         dq = dv_dst
         dk_col = n_heads * head_dim  # d(pre-norm k) columns of dqkv
     else:
@@ -654,17 +836,29 @@ def _triton_attention_bwd(dout, q, k, v_src, v_col, out, lse, cu_seqlens, max_se
         assert dk is None, "the unfused path returns dk in dv_dst's columns [0, Hkv*D)"
         assert row_scale is None
     rs = q if row_scale is None else row_scale
-    _attn_bwd_dq_kernel[grid_q](  # also writes delta, read by the dK/dV kernel
-        q, k, v_src, out, dout, lse, delta, dq, cu_seqlens, v_src.stride(0), v_col,
-        qkv, rstd, q_w, cos_table, sin_table, position_ids, dwq, rs, n_seq, SM_SCALE=scale,
-        HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=128, BLOCK_N=32, FUSE_QK=fuse,
-        SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=3)
-    _attn_bwd_dkdv_kernel[grid_kv](
-        q, k, v_src, dout, lse, delta, dv_dst, cu_seqlens, v_src.stride(0), v_col,
-        dv_dst.stride(0), dk_col, dv_col, qkv, rstd, k_w, cos_table, sin_table, position_ids,
-        dwk, rs, n_seq,
-        SM_SCALE=scale, HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=64, BLOCK_N=128,
-        FUSE_QK=fuse, SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=2)
+    if packed:
+        _attn_bwd_dq_packed_kernel[(n_tiles, n_heads)](
+            q, k, v_src, out, dout, lse, delta, dq, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
+            qkv, rstd, q_w, cos_table, sin_table, position_ids, dwq, rs, SM_SCALE=scale,
+            HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=128, BLOCK_N=32, FUSE_QK=fuse,
+            SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=3)
+        _attn_bwd_dkdv_packed_kernel[(n_tiles, n_kv)](
+            q, k, v_src, dout, lse, delta, dv_dst, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
+            dv_dst.stride(0), dk_col, dv_col, qkv, rstd, k_w, cos_table, sin_table, position_ids,
+            dwk, rs, SM_SCALE=scale, HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=64, BLOCK_N=128,
+            FUSE_QK=fuse, SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=2)
+    else:
+        _attn_bwd_dq_kernel[grid_q](  # also writes delta, read by the dK/dV kernel
+            q, k, v_src, out, dout, lse, delta, dq, cu_seqlens, v_src.stride(0), v_col,
+            qkv, rstd, q_w, cos_table, sin_table, position_ids, dwq, rs, n_seq, SM_SCALE=scale,
+            HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=128, BLOCK_N=32, FUSE_QK=fuse,
+            SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=3)
+        _attn_bwd_dkdv_kernel[grid_kv](
+            q, k, v_src, dout, lse, delta, dv_dst, cu_seqlens, v_src.stride(0), v_col,
+            dv_dst.stride(0), dk_col, dv_col, qkv, rstd, k_w, cos_table, sin_table, position_ids,
+            dwk, rs, n_seq,
+            SM_SCALE=scale, HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=64, BLOCK_N=128,
+            FUSE_QK=fuse, SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=2)
     if fuse:
         return dwq.sum(0), dwk.sum(0)
     return dq
@@ -699,7 +893,7 @@ class _QKNormRoPEAttention(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, qkv, q_weight, k_weight, cos_table, sin_table, position_ids,
-                cu_seqlens, max_seqlen, n_heads, n_kv_heads, eps):
+                cu_seqlens, max_seqlen, n_heads, n_kv_heads, eps, attn_tiles=None):
         total = qkv.shape[0]
         head_dim = cos_table.shape[1]
         q, k, rstd = _qk_norm_rope_fwd(qkv, q_weight, k_weight, cos_table, sin_table,
@@ -708,21 +902,23 @@ class _QKNormRoPEAttention(torch.autograd.Function):
         scale = head_dim ** -0.5
         if TRITON_ATTENTION:
             out, lse = _triton_attention_fwd(q, k, qkv, (n_heads + n_kv_heads) * head_dim,
-                                             cu_seqlens, max_seqlen, scale)
+                                             cu_seqlens, max_seqlen, scale, attn_tiles=attn_tiles)
             rng_state = None
         else:
             out, lse, _, rng_state = torch.ops.flash_attn._flash_attn_varlen_forward(
                 q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen, 0.0, scale, True,
             )
+        tseq, tblk = attn_tiles if attn_tiles is not None else (None, None)
         ctx.save_for_backward(qkv, q_weight, k_weight, cos_table, sin_table, position_ids,
-                              cu_seqlens, q, k, out, lse, rstd, rng_state)
+                              cu_seqlens, q, k, out, lse, rstd, rng_state, tseq, tblk)
         ctx.shape = (n_heads, n_kv_heads, head_dim, max_seqlen, scale, TRITON_ATTENTION)
         return out
 
     @staticmethod
     def backward(ctx, dout):
         (qkv, q_weight, k_weight, cos_table, sin_table, position_ids,
-         cu_seqlens, q, k, out, lse, rstd, rng_state) = ctx.saved_tensors
+         cu_seqlens, q, k, out, lse, rstd, rng_state, tseq, tblk) = ctx.saved_tensors
+        attn_tiles = (tseq, tblk) if tseq is not None else None
         n_heads, n_kv_heads, head_dim, max_seqlen, scale, triton_attn = ctx.shape
         total = qkv.shape[0]
         dout = dout.contiguous()
@@ -735,8 +931,9 @@ class _QKNormRoPEAttention(torch.autograd.Function):
             v_col = (n_heads + n_kv_heads) * head_dim
             dq_w, dk_w = _triton_attention_bwd(
                 dout, q, k, qkv, v_col, out, lse, cu_seqlens, max_seqlen, scale, None, dqkv, v_col,
-                qk_norm=(qkv, rstd, q_weight, k_weight, cos_table, sin_table, position_ids))
-            return (dqkv, dq_w, dk_w, None, None, None, None, None, None, None, None)
+                qk_norm=(qkv, rstd, q_weight, k_weight, cos_table, sin_table, position_ids),
+                attn_tiles=attn_tiles)
+            return (dqkv, dq_w, dk_w, None, None, None, None, None, None, None, None, None)
         else:
             dq = torch.empty_like(q)
             torch.ops.flash_attn._flash_attn_varlen_backward(
@@ -753,7 +950,7 @@ class _QKNormRoPEAttention(torch.autograd.Function):
             num_warps=4,
         )
         dw = dw.sum(0)
-        return (dqkv, dw[0], dw[1], None, None, None, None, None, None, None, None)
+        return (dqkv, dw[0], dw[1], None, None, None, None, None, None, None, None, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -835,7 +1032,73 @@ def _norm_qkv_dgrad_kernel(G, W, X, RSTD, DH, DX, T, N, K: tl.constexpr,
     tl.store(DX + off, (dh + acc - coef[:, None] * x).to(tl.bfloat16), mask=m)
 
 
+@triton.jit
+def _norm_qkv_qk_rope_fwd_kernel(
+    X, WT, QKV, RSTD_IN, QW, KW, COS, SIN, POS, QOUT, KOUT, RSTD_QK,
+    T_, N, EPS: tl.constexpr, QK_EPS: tl.constexpr,
+    HQ: tl.constexpr, HKV: tl.constexpr, K: tl.constexpr, D: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr,
+):
+    """_norm_qkv_fwd_kernel with per-head q/k RMSNorm + rotate-half RoPE fused
+    into the epilogue (when BLOCK_N == D == 128, each n_tile is one complete head).
+    Eliminates re-reading q/k out of QKV."""
+    HALF: tl.constexpr = D // 2
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(T_, BLOCK_M)
+    num_n = N // D
+    group = GROUP_M * num_n
+    first_m = (pid // group) * GROUP_M
+    gsz = tl.minimum(num_m - first_m, GROUP_M)
+    m_tile = first_m + (pid % group) % gsz
+    n_tile = (pid % group) // gsz
+    rm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = n_tile * D + tl.arange(0, D)
+    rk = tl.arange(0, BLOCK_K)
+    t_mask = rm < T_
+    m = t_mask[:, None]
+    a_ptrs = X + rm[:, None] * K + rk[None, :]
+    b_ptrs = WT + rk[:, None] * N + rn[None, :]
+    acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+    ss = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for _ in range(0, K, BLOCK_K):
+        a = tl.load(a_ptrs, mask=m, other=0.0)
+        af = a.to(tl.float32)
+        ss += tl.sum(af * af, 1)
+        acc = tl.dot(a, tl.load(b_ptrs), acc)
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K * N
+    r = tl.rsqrt(ss / K + EPS)
+    qkv_bf16 = (acc * r[:, None]).to(tl.bfloat16)
+    tl.store(QKV + rm[:, None] * N + rn[None, :], qkv_bf16, mask=m)
+    if n_tile == 0:
+        tl.store(RSTD_IN + rm, r, mask=t_mask)
+    if n_tile < HQ + HKV:
+        x1, x2 = tl.split(tl.permute(tl.reshape(qkv_bf16.to(tl.float32), (BLOCK_M, 2, HALF)), (0, 2, 1)))
+        rh = tl.arange(0, HALF)
+        pos = tl.load(POS + rm, mask=t_mask, other=0)
+        table = pos[:, None] * D + rh[None, :]
+        cos1 = tl.load(COS + table, mask=m, other=0.0)
+        cos2 = tl.load(COS + table + HALF, mask=m, other=0.0)
+        sin1 = tl.load(SIN + table, mask=m, other=0.0)
+        sin2 = tl.load(SIN + table + HALF, mask=m, other=0.0)
+        rstd_qk = tl.rsqrt((tl.sum(x1 * x1, 1) + tl.sum(x2 * x2, 1)) / D + QK_EPS)
+        if n_tile < HQ:
+            w1 = tl.load(QW + rh)
+            w2 = tl.load(QW + HALF + rh)
+            out_ptrs = QOUT + rm[:, None] * (HQ * D) + n_tile * D + rh[None, :]
+        else:
+            w1 = tl.load(KW + rh)
+            w2 = tl.load(KW + HALF + rh)
+            out_ptrs = KOUT + rm[:, None] * (HKV * D) + (n_tile - HQ) * D + rh[None, :]
+        n1 = x1 * rstd_qk[:, None] * w1[None, :]
+        n2 = x2 * rstd_qk[:, None] * w2[None, :]
+        tl.store(out_ptrs, (n1 * cos1 - n2 * sin1).to(tl.bfloat16), mask=m)
+        tl.store(out_ptrs + HALF, (n2 * cos2 + n1 * sin2).to(tl.bfloat16), mask=m)
+        tl.store(RSTD_QK + rm * (HQ + HKV) + n_tile, rstd_qk, mask=t_mask)
+
+
 NORM_QKV_FWD_CFG = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
+NORM_QKV_QK_ROPE_FWD_CFG = dict(BLOCK_M=64, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
 NORM_QKV_DGRAD_CFG = dict(BLOCK_M=32, BLOCK_R=32, num_warps=8, num_stages=3)
 # The whole-row dgrad tile keeps BLOCK_M small, so every 32 rows re-read all of W'. At
 # hidden 512 that still beats GEMM + norm backward (1.25 vs 1.69 ms/layer); at 1024
@@ -854,33 +1117,46 @@ class _NormQKVAttention(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, norm_w, w_qkv, q_weight, k_weight, w_o, cos_table, sin_table,
-                position_ids, cu_seqlens, max_seqlen, n_heads, n_kv_heads, eps, qk_eps):
+                position_ids, cu_seqlens, max_seqlen, n_heads, n_kv_heads, eps, qk_eps,
+                attn_tiles=None):
         T_, D = x.shape
         N = w_qkv.shape[0]
         head_dim = cos_table.shape[1]
         wp = (w_qkv * norm_w).to(torch.bfloat16)
         qkv = torch.empty(T_, N, device=x.device, dtype=torch.bfloat16)
         rstd_in = torch.empty(T_, device=x.device, dtype=torch.float32)
-        cfg = NORM_QKV_FWD_CFG
-        _norm_qkv_fwd_kernel[(triton.cdiv(T_, cfg["BLOCK_M"]) * (N // cfg["BLOCK_N"]),)](
-            x, wp.t().contiguous(), qkv, rstd_in, T_, N, EPS=eps, K=D, **cfg)
-        q, k, rstd = _qk_norm_rope_fwd(qkv, q_weight, k_weight, cos_table, sin_table,
-                                       position_ids, n_heads, n_kv_heads, qk_eps)
+        if head_dim == 128 and N == (n_heads + 2 * n_kv_heads) * 128:
+            q = torch.empty(T_, n_heads, head_dim, device=x.device, dtype=x.dtype)
+            k = torch.empty(T_, n_kv_heads, head_dim, device=x.device, dtype=x.dtype)
+            rstd = torch.empty(T_, n_heads + n_kv_heads, device=x.device, dtype=torch.float32)
+            cfg = NORM_QKV_QK_ROPE_FWD_CFG
+            _norm_qkv_qk_rope_fwd_kernel[(triton.cdiv(T_, cfg["BLOCK_M"]) * (N // 128),)](
+                x, wp.t().contiguous(), qkv, rstd_in, q_weight, k_weight, cos_table, sin_table,
+                position_ids, q, k, rstd, T_, N, EPS=eps, QK_EPS=qk_eps,
+                HQ=n_heads, HKV=n_kv_heads, K=D, D=128, **cfg)
+        else:
+            cfg = NORM_QKV_FWD_CFG
+            _norm_qkv_fwd_kernel[(triton.cdiv(T_, cfg["BLOCK_M"]) * (N // cfg["BLOCK_N"]),)](
+                x, wp.t().contiguous(), qkv, rstd_in, T_, N, EPS=eps, K=D, **cfg)
+            q, k, rstd = _qk_norm_rope_fwd(qkv, q_weight, k_weight, cos_table, sin_table,
+                                           position_ids, n_heads, n_kv_heads, qk_eps)
         scale = head_dim ** -0.5
         out, lse = _triton_attention_fwd(q, k, qkv, (n_heads + n_kv_heads) * head_dim,
-                                         cu_seqlens, max_seqlen, scale)
+                                         cu_seqlens, max_seqlen, scale, attn_tiles=attn_tiles)
         wo = w_o.to(torch.bfloat16)
         h = x + out.view(T_, n_heads * head_dim) @ wo.t()
+        tseq, tblk = attn_tiles if attn_tiles is not None else (None, None)
         ctx.save_for_backward(x, norm_w, w_qkv, wp, rstd_in, qkv, q_weight, k_weight,
                               cos_table, sin_table, position_ids, cu_seqlens, q, k, out, lse,
-                              rstd, wo)
+                              rstd, wo, tseq, tblk)
         ctx.shape = (n_heads, n_kv_heads, head_dim, max_seqlen, scale)
         return h
 
     @staticmethod
     def backward(ctx, dh):
         (x, norm_w, w_qkv, wp, rstd_in, qkv, q_weight, k_weight, cos_table, sin_table,
-         position_ids, cu_seqlens, q, k, out, lse, rstd, wo) = ctx.saved_tensors
+         position_ids, cu_seqlens, q, k, out, lse, rstd, wo, tseq, tblk) = ctx.saved_tensors
+        attn_tiles = (tseq, tblk) if tseq is not None else None
         n_heads, n_kv_heads, head_dim, max_seqlen, scale = ctx.shape
         T_, D = x.shape
         N = qkv.shape[1]
@@ -893,7 +1169,7 @@ class _NormQKVAttention(torch.autograd.Function):
         dq_w, dk_w = _triton_attention_bwd(
             dout, q, k, qkv, v_col, out, lse, cu_seqlens, max_seqlen, scale, None, dqkv, v_col,
             qk_norm=(qkv, rstd, q_weight, k_weight, cos_table, sin_table, position_ids),
-            row_scale=rstd_in)
+            row_scale=rstd_in, attn_tiles=attn_tiles)
         if D <= NORM_QKV_FUSED_DGRAD_MAX_D:
             dx = torch.empty_like(x)
             cfg = NORM_QKV_DGRAD_CFG
@@ -906,7 +1182,7 @@ class _NormQKVAttention(torch.autograd.Function):
             dx = (dh.float() + p - coef[:, None] * xf).to(x.dtype)
         dwp = (dqkv.t() @ x).float()
         return (dx, (dwp * w_qkv).sum(0), dwp * norm_w, dq_w, dk_w, dwo.float(),
-                None, None, None, None, None, None, None, None, None)
+                None, None, None, None, None, None, None, None, None, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -942,17 +1218,35 @@ def _use_fp8_mlp(block, h: torch.Tensor) -> bool:
     return d % 128 == 0 and d & (d - 1) == 0 and inter % 128 == 0
 
 
+_FP8_CONST_CACHE: dict = {}
+
+
 @torch.no_grad()
 def fp8_update_scales(model: nn.Module) -> None:
     """Roll every fp8 MLP / expert block's recorded amax into next step's scales."""
-    for m in model.modules():
-        if isinstance(m, (MLP, Experts)):
-            fmax = m.fp8_scale.new_tensor(FP8_SITE_MAX)
-            new = torch.exp2(torch.floor(torch.log2(fmax / m.fp8_amax.clamp(min=1e-30)))
-                             - m.fp8_scale.new_tensor(FP8_HEADROOM_BINADES))
-            m.fp8_scale.copy_(torch.where(m.fp8_amax > 0, new, m.fp8_scale))
-            m.fp8_seeded.logical_or_(m.fp8_amax > 0)
-            m.fp8_amax.zero_()
+    mods = [m for m in model.modules() if isinstance(m, (MLP, Experts))]
+    if not mods:
+        return
+    dev = mods[0].fp8_scale.device
+    consts = _FP8_CONST_CACHE.get(dev)
+    if consts is None:
+        consts = (
+            torch.tensor(FP8_SITE_MAX, device=dev, dtype=torch.float32),
+            torch.tensor(FP8_HEADROOM_BINADES, device=dev, dtype=torch.float32),
+        )
+        _FP8_CONST_CACHE[dev] = consts
+    fmax, headroom = consts
+    scales = [m.fp8_scale for m in mods]
+    amaxes = [m.fp8_amax for m in mods]
+    amax = torch.stack(amaxes)
+    scale = torch.stack(scales)
+    new = torch.exp2(torch.floor(torch.log2(fmax / amax.clamp(min=1e-30))) - headroom)
+    pos = amax > 0
+    upd = torch.where(pos, new, scale)
+    torch._foreach_copy_(scales, list(upd.unbind(0)))
+    for i, m in enumerate(mods):
+        m.fp8_seeded.logical_or_(pos[i])
+    torch._foreach_zero_(amaxes)
 
 
 @torch.no_grad()
@@ -2125,6 +2419,28 @@ def _use_fused_norm_mlp(block, h: torch.Tensor) -> bool:
             and h.dim() == 2)
 
 
+SWIGLU_FUSED_BWD_MAX_D = 512
+
+
+@triton.jit
+def _swiglu_bwd_mat_kernel(GU, DH, RS, DGU, R, I, BLOCK_R: tl.constexpr, BLOCK_I: tl.constexpr):
+    """Materialize rstd * d_gu (bf16) once for wide models (D > 512) where
+    recomputing the SwiGLU derivative inside every dgrad/wgrad tile loses to
+    one bandwidth-bound pass + cuBLAS GEMMs (saves ~92-115 ms/step on 0.6B)."""
+    pr = tl.program_id(0)
+    pi = tl.program_id(1)
+    rr = pr * BLOCK_R + tl.arange(0, BLOCK_R)
+    ri = pi * BLOCK_I + tl.arange(0, BLOCK_I)
+    m = (rr < R)[:, None] & (ri < I)[None, :]
+    g = tl.load(GU + rr[:, None] * (2 * I) + ri[None, :], mask=m, other=0.0).to(tl.float32)
+    u = tl.load(GU + rr[:, None] * (2 * I) + (ri + I)[None, :], mask=m, other=0.0).to(tl.float32)
+    d = tl.load(DH + rr[:, None] * I + ri[None, :], mask=m, other=0.0).to(tl.float32)
+    d = d * tl.load(RS + rr, mask=rr < R, other=0.0)[:, None]
+    dg, du = _swiglu_tiles(g, u, d)
+    tl.store(DGU + rr[:, None] * (2 * I) + ri[None, :], dg, mask=m)
+    tl.store(DGU + rr[:, None] * (2 * I) + (ri + I)[None, :], du, mask=m)
+
+
 class _NormSwiGLU(torch.autograd.Function):
     """SwiGLU(gate_up(rmsnorm(h))) for a dense MLP: _FusedSwiGLU with the
     post-attention RMSNorm folded in, as _NormQKVAttention does for qkv. The norm
@@ -2150,6 +2466,19 @@ class _NormSwiGLU(torch.autograd.Function):
     def backward(ctx, dout):
         h, norm_w, w_gu, wp, gu, offs, rstd = ctx.saved_tensors
         dout = dout.contiguous()
+        if h.shape[1] > SWIGLU_FUSED_BWD_MAX_D and triton is not None and h.is_cuda:
+            R_, twoI = gu.shape
+            I_ = twoI // 2
+            dgu = torch.empty_like(gu)
+            _swiglu_bwd_mat_kernel[(triton.cdiv(R_, 16), triton.cdiv(I_, 128))](
+                gu, dout, rstd, dgu, R_, I_, BLOCK_R=16, BLOCK_I=128, num_warps=4
+            )
+            p = (dgu @ wp[0]).float()
+            hf = h.float()
+            coef = rstd * rstd * (hf * p).sum(-1) / h.shape[1]
+            dh = (p - coef[:, None] * hf).to(h.dtype)
+            dwp = (dgu.t() @ h).float()
+            return dh, (dwp * w_gu).sum(0), dwp * norm_w, None
         p = _swiglu_dgrad(gu, dout, wp, offs, row_scale=rstd).float()
         hf = h.float()
         coef = rstd * rstd * (hf * p).sum(-1) / h.shape[1]
@@ -2378,12 +2707,13 @@ class Block(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(self, x, rope, cu_seqlens, max_seqlen):
+    def forward(self, x, rope, cu_seqlens, max_seqlen, attn_tiles=None):
         if _use_fused_norm_qkv(self.self_attn, x):
             h = self.self_attn.forward_with_norm(x, self.input_layernorm, rope, cu_seqlens,
-                                                 max_seqlen)
+                                                 max_seqlen, attn_tiles=attn_tiles)
         else:
-            h = x + self.self_attn(self.input_layernorm(x), rope, cu_seqlens, max_seqlen)
+            h = x + self.self_attn(self.input_layernorm(x), rope, cu_seqlens, max_seqlen,
+                                   attn_tiles=attn_tiles)
         if _use_fp8_mlp(self, h):
             y = _FP8MLPBlock.apply(
                 h, self.post_attention_layernorm.weight, self.mlp.gate_up_proj.weight,
@@ -2413,36 +2743,44 @@ FUSED_CE_CHUNK = 8192  # tokens per chunk: one (chunk, vocab) bf16 logits buffer
 def _ce_rows_kernel(LOGITS, TARGETS, LOSS, V, stride, IGNORE: tl.constexpr,
                     WRITE_GRAD: tl.constexpr, BLOCK_V: tl.constexpr):
     """One row of a (rows, V) bf16 logits chunk: loss = logsumexp - logit[target]
-    in fp32 (an online max/sum pass), and with WRITE_GRAD the gradient
-    softmax - onehot written over the logits in bf16. Ignored rows get loss 0
-    and a zero gradient."""
+    in fp32 (an online max/sum pass in base 2), and with WRITE_GRAD the gradient
+    softmax - onehot written over the logits in bf16. Ignored rows exit early
+    with loss 0 and a zero gradient."""
     row = tl.program_id(0)
+    t = tl.load(TARGETS + row)
+    valid = t != IGNORE
     base = LOGITS + row.to(tl.int64) * stride
     cols = tl.arange(0, BLOCK_V)
+    if not valid:
+        tl.store(LOSS + row, 0.0)
+        if WRITE_GRAD:
+            zeros = tl.zeros((BLOCK_V,), dtype=tl.bfloat16)
+            for v0 in range(0, V, BLOCK_V):
+                idx = v0 + cols
+                tl.store(base + idx, zeros, mask=idx < V)
+        return
+    LOG2E: tl.constexpr = 1.4426950408889634
+    LN2: tl.constexpr = 0.6931471805599453
     # finite sentinel, not -inf: a lane that never sees a column (V < BLOCK_V)
-    # would otherwise compute exp(-inf - -inf) = NaN; masked lanes add exactly 0
+    # would otherwise compute exp2(-inf - -inf) = NaN; masked lanes add exactly 0
     m = tl.full((BLOCK_V,), -1.0e30, tl.float32)
     s = tl.zeros((BLOCK_V,), tl.float32)
     for v0 in range(0, V, BLOCK_V):
         vmask = v0 + cols < V
-        x = tl.load(base + v0 + cols, mask=vmask, other=-1.0e30).to(tl.float32)
+        x = tl.load(base + v0 + cols, mask=vmask, other=-1.0e30).to(tl.float32) * LOG2E
         m_new = tl.maximum(m, x)
-        s = s * tl.exp(m - m_new) + tl.where(vmask, tl.exp(x - m_new), 0.0)
+        s = s * tl.exp2(m - m_new) + tl.where(vmask, tl.exp2(x - m_new), 0.0)
         m = m_new
     m_row = tl.max(m, 0)
-    lse = m_row + tl.log(tl.sum(s * tl.exp(m - m_row), 0))
-    t = tl.load(TARGETS + row)
-    valid = t != IGNORE
-    t_safe = tl.where(valid, t, 0)
-    x_t = tl.load(base + t_safe).to(tl.float32)
-    tl.store(LOSS + row, tl.where(valid, lse - x_t, 0.0))
+    lse2 = m_row + tl.log2(tl.sum(s * tl.exp2(m - m_row), 0))
+    x_t = tl.load(base + t).to(tl.float32)
+    tl.store(LOSS + row, lse2 * LN2 - x_t)
     if WRITE_GRAD:
         for v0 in range(0, V, BLOCK_V):
             idx = v0 + cols
             vmask = idx < V
-            x = tl.load(base + idx, mask=vmask, other=0.0).to(tl.float32)
-            g = tl.exp(x - lse) - tl.where(idx == t_safe, 1.0, 0.0)
-            g = tl.where(valid, g, 0.0)
+            x = tl.load(base + idx, mask=vmask, other=0.0).to(tl.float32) * LOG2E
+            g = tl.exp2(x - lse2) - tl.where(idx == t, 1.0, 0.0)
             tl.store(base + idx, g.to(tl.bfloat16), mask=vmask)
 
 
@@ -2460,7 +2798,9 @@ class _LinearCrossEntropy(torch.autograd.Function):
         T, D = h.shape
         V = weight.shape[0]
         wb = weight.to(torch.bfloat16)
-        losses, dhs = [], []
+        block_v = 8192 if V > 4096 else (512 if V <= 512 else 4096)
+        losses = []
+        dhs = []
         dw = torch.zeros(V, D, device=h.device, dtype=torch.float32) if with_grad else None
         for s in range(0, T, FUSED_CE_CHUNK):
             hc = h[s:s + FUSED_CE_CHUNK]
@@ -2469,11 +2809,11 @@ class _LinearCrossEntropy(torch.autograd.Function):
             loss = torch.empty(hc.shape[0], device=h.device, dtype=torch.float32)
             _ce_rows_kernel[(hc.shape[0],)](
                 logits, tc, loss, V, logits.stride(0), IGNORE=LOSS_IGNORE_INDEX,
-                WRITE_GRAD=with_grad, BLOCK_V=4096, num_warps=8)
+                WRITE_GRAD=with_grad, BLOCK_V=block_v, num_warps=8)
             losses.append(loss)
             if with_grad:  # logits now holds d(loss)/d(logits)
                 dhs.append(logits @ wb)
-                dw += (logits.t() @ hc).float()
+                dw.add_(torch.mm(logits.t(), hc))
         if with_grad:
             ctx.save_for_backward(torch.cat(dhs), dw)
         return torch.cat(losses).sum()
@@ -2527,6 +2867,7 @@ class ByteLM(nn.Module):
         max_seqlen,
         output_router_logits: bool = False,
         targets=None,
+        attn_tiles=None,
     ):
         """Logits, or with targets the summed cross-entropy (fused LM head + loss,
         no logits materialized), plus router outputs if requested."""
@@ -2552,7 +2893,7 @@ class ByteLM(nn.Module):
         selected_experts = []
         for layer in self.layers:
             x, layer_router_logits, layer_selected_experts = layer(
-                x, rope, cu_seqlens, max_seqlen
+                x, rope, cu_seqlens, max_seqlen, attn_tiles=attn_tiles
             )
             if layer_router_logits is not None:
                 router_logits.append(layer_router_logits)
@@ -2783,15 +3124,17 @@ if triton is not None:
         A, B, C, Out, M, N, K,
         sab, sam, sak, sbb, sbk, sbn, scb, scm, scn, sob, som, son,
         alpha, beta, P_PTRS, spm, spn, neg_lr, SQ, sqb, sqt,
-        HAS_C: tl.constexpr, UPDATE: tl.constexpr, ROWSQ: tl.constexpr,
+        HAS_C: tl.constexpr, UPDATE: tl.constexpr, WRITE_OUT: tl.constexpr,
+        ROWSQ: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
         GROUP_M: tl.constexpr,
     ):
         """Out[b] = alpha * A[b] @ B[b] + beta * C[b]; fp32 accumulation,
         arbitrary strides, tiles must divide M/N/K (checked by the caller).
-        With UPDATE, Out is not written: the result, rounded to Out's dtype as it
-        would be stored, is applied to an fp32 parameter instead, P[b] += neg_lr *
-        result, P[b] at address P_PTRS[b] with element strides (spm, spn).
+        With UPDATE, the result (rounded to Out's dtype as it would be stored)
+        is applied to an fp32 parameter, P[b] += neg_lr * result, P[b] at
+        address P_PTRS[b] with element strides (spm, spn); with WRITE_OUT it is
+        also written to Out (used by sharded Muon to exchange the bf16 updates).
         With ROWSQ, each tile also stores the sums of squares of its (rounded)
         result along one axis: ROWSQ=1 sums over the tile's columns into
         SQ[b, pid_n, rows], ROWSQ=2 sums over its rows into SQ[b, pid_m, cols].
@@ -2824,7 +3167,11 @@ if triton is not None:
             c = tl.load(C + bid * scb + rm[:, None] * scm + rn[None, :] * scn)
             acc = acc + beta * c.to(tl.float32)
         if UPDATE:
-            upd = acc.to(Out.dtype.element_ty).to(tl.float32)
+            rounded = acc.to(Out.dtype.element_ty)
+            if WRITE_OUT:
+                out_ptrs = Out + bid * sob + rm[:, None] * som + rn[None, :] * son
+                tl.store(out_ptrs, rounded)
+            upd = rounded.to(tl.float32)
             p_base = tl.load(P_PTRS + bid).to(tl.pointer_type(tl.float32))
             p_ptrs = p_base + rm[:, None] * spm + rn[None, :] * spn
             tl.store(p_ptrs, tl.load(p_ptrs) + neg_lr * upd)
@@ -2837,6 +3184,39 @@ if triton is not None:
         if ROWSQ == 2:
             r = acc.to(Out.dtype.element_ty).to(tl.float32)
             tl.store(SQ + bid * sqb + pid_m * sqt + rn, tl.sum(r * r, axis=0))
+
+
+if triton is not None:
+
+    @triton.jit
+    def _apply_bf16_update_kernel(
+        O, P_PTRS, R, C, sob, sor, soc, neg_lr,
+        BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr,
+    ):
+        """P[b] += neg_lr * O[b]: O is a (B, R, C) bf16 stack with arbitrary
+        strides, P[b] a contiguous fp32 (R, C) parameter at address P_PTRS[b]."""
+        pid_r = tl.program_id(0)
+        pid_c = tl.program_id(1)
+        bid = tl.program_id(2)
+        rr = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        rc = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = (rr < R)[:, None] & (rc[None, :] < C)
+        o = tl.load(O + bid * sob + rr[:, None] * sor + rc[None, :] * soc,
+                    mask=mask, other=0.0).to(tl.float32)
+        p_base = tl.load(P_PTRS + bid).to(tl.pointer_type(tl.float32))
+        p_ptrs = p_base + rr[:, None] * C + rc[None, :]
+        p = tl.load(p_ptrs, mask=mask, other=0.0)
+        tl.store(p_ptrs, p + neg_lr * o, mask=mask)
+
+
+def _apply_bf16_update(ortho, p_ptrs, neg_lr: float) -> None:
+    """One pass applying a (B, R, C) bf16 orthogonalized update to fp32 params."""
+    batch, rows, cols = ortho.shape
+    grid = (triton.cdiv(rows, 64), triton.cdiv(cols, 128), batch)
+    _apply_bf16_update_kernel[grid](
+        ortho, p_ptrs, rows, cols, *ortho.stride(), float(neg_lr),
+        BLOCK_R=64, BLOCK_C=128, num_warps=8,
+    )
 
 
 if triton is not None:
@@ -2922,12 +3302,13 @@ def _bmm_epilogue_supported(rows: int, cols: int) -> bool:
     return triton is not None and rows % 128 == 0 and cols % 64 == 0
 
 
-def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, rowsq=0):
+def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_out=False,
+                  rowsq=0):
     """out = alpha * bmm(A, B) + beta * C with a fixed, shape-derived tile
     config.  No autotuning: every DDP rank must pick the same kernel so the
     Muon updates stay bit-identical across ranks. update = (param pointer
     table (B,) int64, row stride, col stride, -lr): apply the result (rounded
-    to out's dtype) to fp32 parameters instead of writing out.
+    to out's dtype) to fp32 parameters (and also write out when write_out=True).
     rowsq = 1 / 2: also return the fp32 sums of squares of out along its last /
     second-to-last axis, shape (B, m) / (B, n), gathered in the same pass."""
     batch, m, k = A.shape
@@ -2950,7 +3331,7 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, rowsq=
         *A.stride(), *B.stride(), *strides_c, *out.stride(),
         float(alpha), float(beta), p_ptrs, spm, spn, float(neg_lr),
         sq, tiles * kept, kept,
-        HAS_C=C is not out, UPDATE=update is not None, ROWSQ=rowsq,
+        HAS_C=C is not out, UPDATE=update is not None, WRITE_OUT=write_out, ROWSQ=rowsq,
         BLOCK_M=128, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
         num_warps=8 if block_n == 256 else 4,
         num_stages=3 if block_n == 256 else 4,
@@ -2959,7 +3340,7 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, rowsq=
 
 
 def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
-                           row_sq: bool = False):
+                           row_sq: bool = False, write_out: bool = False):
     """Orthogonalize a (B, r, c) stack of same-shape matrices (one bmm chain
     per iteration -- the step is kernel-launch-bound on GB10 otherwise).
 
@@ -2976,7 +3357,8 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
 
     update = (param pointer table, neg_lr): on the Triton path the last product
     is applied straight to the fp32 parameters (p += neg_lr * result, see
-    _bmm_epilogue) and nothing is returned; callers check the return value.
+    _bmm_epilogue) and nothing is returned (unless write_out=True, in which case
+    the contiguous bf16 output tensor is also returned for DDP update exchange).
 
     row_sq=True (NorMuon) returns (result, sq): sq is the fp32 (B, r) sum of
     squares of every row of the result, gathered inside the last product on the
@@ -3004,8 +3386,8 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
                 p_ptrs, neg_lr, (sp_r, sp_c) = update
                 spm, spn = (sp_c, sp_r) if transpose_needed else (sp_r, sp_c)
                 _bmm_epilogue(B, X, next_X, C=X, alpha=1.0, beta=a,
-                              update=(p_ptrs, spm, spn, neg_lr))
-                return None
+                              update=(p_ptrs, spm, spn, neg_lr), write_out=write_out)
+                return (next_X.mT if transpose_needed else next_X) if write_out else None
             if row_sq and i == steps - 1:
                 # the result's rows are this product's columns when transposed
                 _, sq = _bmm_epilogue(B, X, next_X, C=X, alpha=1.0, beta=a,
@@ -3031,7 +3413,7 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
     def __init__(self, param_groups):
         defaults = dict(lr=1e-4, weight_decay=0.0, use_muon=False, momentum=0.95,
                         nesterov=True, ns_steps=5, betas=(0.9, 0.99), eps=1e-8,
-                        normuon=False, normuon_beta2=0.95)
+                        normuon=False, normuon_beta2=0.95, shard_muon=True)
         super().__init__(param_groups, defaults)
 
     def load_state_dict(self, state_dict):
@@ -3061,50 +3443,149 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
             cache[key] = torch.tensor(ptrs, dtype=torch.int64, device=items[0][0].device)
         return cache[key]
 
-    def _muon_group(self, group):
+    def _stage_muon_items(self, group, items, batch_sizes, ndim, rows, cols):
         momentum = group["momentum"]
+        stacked = torch.empty(
+            (sum(batch_sizes), rows, cols), device=items[0][0].device,
+            dtype=torch.bfloat16,
+        )
+        offset = 0
+        for (p, g, v), batch_size in zip(items, batch_sizes):
+            if ndim == 2:
+                g, v = g.unsqueeze(0), v.unsqueeze(0)
+            staged = stacked[offset : offset + batch_size]
+            if group["nesterov"] and _momentum_stage_supported(g, v, staged, momentum):
+                _momentum_stage(g, v, staged, momentum)
+            else:
+                v.lerp_(g, 1 - momentum)
+                if group["nesterov"]:
+                    torch.lerp(g, v, momentum, out=staged)
+                else:
+                    staged.copy_(v)
+            offset += batch_size
+        return stacked
+
+    def _muon_group(self, group):
         params = [p for p in group["params"] if p.grad is not None]
         if not params:
             return
-        grads = [p.grad.float() for p in params]
-        vs = []
+        by_shape_raw: dict[tuple[int, int, int], list] = {}
         for p in params:
-            state = self.state[p]
-            if "v" not in state:
-                state["v"] = torch.zeros_like(p, dtype=torch.float32)
-            vs.append(state["v"])
-        by_shape: dict[tuple[int, int, int], list] = {}
-        for p, g, v in zip(params, grads, vs):
             if p.ndim not in (2, 3):
                 raise ValueError(f"Muon requires 2-D or 3-D parameters, got {p.shape}")
-            by_shape.setdefault((p.ndim, p.shape[-2], p.shape[-1]), []).append((p, g, v))
-        for (ndim, rows, cols), items in by_shape.items():
-            batch_sizes = [1 if ndim == 2 else p.shape[0] for p, _, _ in items]
-            stacked = torch.empty(
-                (sum(batch_sizes), rows, cols), device=items[0][0].device,
-                dtype=torch.bfloat16,
+            by_shape_raw.setdefault((p.ndim, p.shape[-2], p.shape[-1]), []).append(p)
+
+        distributed = (
+            group.get("shard_muon", True)
+            and dist.is_available() and dist.is_initialized()
+            and dist.get_world_size() > 1
+        )
+        rank = dist.get_rank() if distributed else 0
+        world_size = dist.get_world_size() if distributed else 1
+        pending_muon = []
+        pending_normuon = []
+
+        for (ndim, rows, cols), shape_params in by_shape_raw.items():
+            batch_sizes = [1 if ndim == 2 else p.shape[0] for p in shape_params]
+            can_shard = (
+                distributed
+                and triton is not None
+                and shape_params[0].is_cuda
+                and _bmm_epilogue_supported(min(rows, cols), max(rows, cols))
+                and len(shape_params) >= world_size
+                and len(shape_params) % world_size == 0
+                and len(set(batch_sizes)) == 1
+                and all(p.dtype == torch.float32 and p.is_contiguous() for p in shape_params)
             )
-            offset = 0
-            for (p, g, v), batch_size in zip(items, batch_sizes):
-                if ndim == 2:
-                    g, v = g.unsqueeze(0), v.unsqueeze(0)
-                staged = stacked[offset : offset + batch_size]
-                # Momentum update v <- lerp(v, g, 1-m) and the Nesterov update
-                # lerp(g, v, m) written straight into the bf16 Newton-Schulz
-                # staging stack (fp32 math, one rounding). On CUDA both happen
-                # in one fused Triton pass: one read of g and v, one fp32 and
-                # one bf16 write. The optimizer step is bandwidth bound on
-                # GB10, so these passes are most of its non-GEMM time. The
-                # torch path below is bit-identical and serves CPU/edge cases.
-                if group["nesterov"] and _momentum_stage_supported(g, v, staged, momentum):
-                    _momentum_stage(g, v, staged, momentum)
-                else:
-                    v.lerp_(g, 1 - momentum)
-                    if group["nesterov"]:
-                        torch.lerp(g, v, momentum, out=staged)
+            if can_shard:
+                chunk_len = len(shape_params) // world_size
+                my_start = rank * chunk_len
+                my_params = shape_params[my_start : my_start + chunk_len]
+                my_bs = batch_sizes[my_start : my_start + chunk_len]
+                my_items = []
+                for p in my_params:
+                    state = self.state[p]
+                    if "v" not in state:
+                        state["v"] = torch.zeros_like(p, dtype=torch.float32)
+                    my_items.append((p, p.grad.float(), state["v"]))
+                stacked = self._stage_muon_items(group, my_items, my_bs, ndim, rows, cols)
+                lr = group["lr"] * max(1, rows / cols) ** 0.5
+                if group["normuon"]:
+                    my_ortho, my_scale = self._normuon_compute(group, my_items, my_bs, stacked)
+                    _row_scaled_update(my_ortho, my_scale, self._param_ptrs(my_items, my_bs), -lr)
+                    send_o = my_ortho if my_ortho.is_contiguous() else my_ortho.contiguous()
+                    send_s = my_scale if my_scale.is_contiguous() else my_scale.contiguous()
+                    if world_size == 2:
+                        peer = 1 - rank
+                        peer_start = peer * chunk_len
+                        peer_items = [(p, None, None) for p in shape_params[peer_start : peer_start + chunk_len]]
+                        peer_bs = batch_sizes[peer_start : peer_start + chunk_len]
+                        recv_o = torch.empty_like(send_o)
+                        recv_s = torch.empty_like(send_s)
+                        reqs = dist.batch_isend_irecv([
+                            dist.P2POp(dist.isend, send_o, peer),
+                            dist.P2POp(dist.irecv, recv_o, peer),
+                            dist.P2POp(dist.isend, send_s, peer),
+                            dist.P2POp(dist.irecv, recv_s, peer),
+                        ])
+                        pending_normuon.append((reqs, [(peer_items, peer_bs, recv_o, recv_s)], lr, (send_o, send_s)))
                     else:
-                        staged.copy_(v)
-                offset += batch_size
+                        all_o = torch.empty((world_size, *send_o.shape), device=send_o.device, dtype=send_o.dtype)
+                        all_s = torch.empty((world_size, *send_s.shape), device=send_s.device, dtype=send_s.dtype)
+                        req_o = dist.all_gather_into_tensor(all_o, send_o, async_op=True)
+                        req_s = dist.all_gather_into_tensor(all_s, send_s, async_op=True)
+                        slices = []
+                        for r in range(world_size):
+                            if r == rank:
+                                continue
+                            rs = r * chunk_len
+                            slices.append((
+                                [(p, None, None) for p in shape_params[rs : rs + chunk_len]],
+                                batch_sizes[rs : rs + chunk_len], all_o[r], all_s[r],
+                            ))
+                        pending_normuon.append(([req_o, req_s], slices, lr, (send_o, send_s)))
+                    continue
+
+                # Standard sharded Muon: apply local shard in last NS epilogue AND write bf16 out
+                update = (self._param_ptrs(my_items, my_bs), -lr, (cols, 1))
+                my_ortho = _newtonschulz5_batched(
+                    stacked, steps=group["ns_steps"], update=update, write_out=True
+                )
+                send_o = my_ortho if my_ortho.is_contiguous() else my_ortho.contiguous()
+                if world_size == 2:
+                    peer = 1 - rank
+                    peer_start = peer * chunk_len
+                    peer_items = [(p, None, None) for p in shape_params[peer_start : peer_start + chunk_len]]
+                    peer_bs = batch_sizes[peer_start : peer_start + chunk_len]
+                    recv_o = torch.empty_like(send_o)
+                    reqs = dist.batch_isend_irecv([
+                        dist.P2POp(dist.isend, send_o, peer),
+                        dist.P2POp(dist.irecv, recv_o, peer),
+                    ])
+                    pending_muon.append((reqs, [(peer_items, peer_bs, recv_o)], lr, send_o))
+                else:
+                    all_o = torch.empty((world_size, *send_o.shape), device=send_o.device, dtype=send_o.dtype)
+                    req = dist.all_gather_into_tensor(all_o, send_o, async_op=True)
+                    slices = []
+                    for r in range(world_size):
+                        if r == rank:
+                            continue
+                        rs = r * chunk_len
+                        slices.append((
+                            [(p, None, None) for p in shape_params[rs : rs + chunk_len]],
+                            batch_sizes[rs : rs + chunk_len], all_o[r],
+                        ))
+                    pending_muon.append(([req], slices, lr, send_o))
+                continue
+
+            # Unsharded path (single-rank, CPU, or indivisible shape group)
+            items = []
+            for p in shape_params:
+                state = self.state[p]
+                if "v" not in state:
+                    state["v"] = torch.zeros_like(p, dtype=torch.float32)
+                items.append((p, p.grad.float(), state["v"]))
+            stacked = self._stage_muon_items(group, items, batch_sizes, ndim, rows, cols)
             # aspect-ratio factor; also what makes Muon lr width-invariant
             lr = group["lr"] * max(1, rows / cols) ** 0.5
             fusable = stacked.is_cuda and all(
@@ -3127,6 +3608,18 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                 ortho_updates,
                 alpha=-lr,
             )
+
+        # Finish overlapped peer update exchanges and apply peer shards
+        for reqs, slices, lr, _keepalive in pending_muon:
+            for req in reqs:
+                req.wait()
+            for peer_items, peer_bs, buf in slices:
+                _apply_bf16_update(buf, self._param_ptrs(peer_items, peer_bs), -lr)
+        for reqs, slices, lr, _keepalive in pending_normuon:
+            for req in reqs:
+                req.wait()
+            for peer_items, peer_bs, buf, scale in slices:
+                _row_scaled_update(buf, scale, self._param_ptrs(peer_items, peer_bs), -lr)
 
     def _row_ms(self, items, batch_sizes, rows):
         """(B, rows) fp32 running mean square of every row's orthogonalized
@@ -3153,16 +3646,8 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
             cache[key] = stack
         return stack
 
-    def _normuon_update(self, group, items, batch_sizes, stacked, lr, fusable):
-        """NorMuon (arXiv:2510.05491): divide every row (neuron) of the
-        orthogonalized update by the running RMS of that row's past updates,
-        then restore each matrix's Frobenius norm, so the step keeps Muon's
-        size and only its split across rows changes.
-
-        The row sums of squares come out of the last Newton-Schulz product, and
-        both norms follow from them (||O||^2 = sum_i sq_i, ||scaled O||^2 =
-        sum_i scale_i^2 sq_i), so the matrices are touched once more only: a
-        single pass that applies row-scaled O to the parameters."""
+    def _normuon_compute(self, group, items, batch_sizes, stacked):
+        """Compute orthogonalized updates and per-row NorMuon scales."""
         rows, cols = stacked.shape[-2:]
         ortho, row_sq = _newtonschulz5_batched(
             stacked, steps=group["ns_steps"], row_sq=True)
@@ -3176,6 +3661,19 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
         scaled_sq = (scale.square() * row_sq).sum(dim=-1, keepdim=True)
         # an all-zero update (unused expert) keeps scale * O = 0 instead of NaN
         scale *= (row_sq.sum(dim=-1, keepdim=True) / scaled_sq.clamp_min(1e-30)).sqrt_()
+        return ortho, scale
+
+    def _normuon_update(self, group, items, batch_sizes, stacked, lr, fusable):
+        """NorMuon (arXiv:2510.05491): divide every row (neuron) of the
+        orthogonalized update by the running RMS of that row's past updates,
+        then restore each matrix's Frobenius norm, so the step keeps Muon's
+        size and only its split across rows changes.
+
+        The row sums of squares come out of the last Newton-Schulz product, and
+        both norms follow from them (||O||^2 = sum_i sq_i, ||scaled O||^2 =
+        sum_i scale_i^2 sq_i), so the matrices are touched once more only: a
+        single pass that applies row-scaled O to the parameters."""
+        ortho, scale = self._normuon_compute(group, items, batch_sizes, stacked)
         if fusable and triton is not None:
             _row_scaled_update(ortho, scale, self._param_ptrs(items, batch_sizes), -lr)
             return
@@ -3204,6 +3702,24 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
             exp_avgs.append(state["exp_avg"])
             exp_avg_sqs.append(state["exp_avg_sq"])
         t = self.state[params[0]]["step"]
+        if (
+            params[0].is_cuda
+            and hasattr(torch, "_fused_adamw_")
+            and all(p.dtype == torch.float32 and g.dtype == torch.float32 for p, g in zip(params, grads))
+        ):
+            step_cache = self.__dict__.setdefault("_adamw_step_t", {})
+            dev = params[0].device
+            step_t = step_cache.get(dev)
+            if step_t is None:
+                step_t = torch.zeros((), device=dev, dtype=torch.float32)
+                step_cache[dev] = step_t
+            step_t.fill_(float(t))
+            torch._fused_adamw_(
+                params, grads, exp_avgs, exp_avg_sqs, [], [step_t] * len(params),
+                lr=lr, beta1=beta1, beta2=beta2, weight_decay=wd, eps=eps,
+                amsgrad=False, maximize=False,
+            )
+            return
         torch._foreach_mul_(exp_avgs, beta1)
         torch._foreach_add_(exp_avgs, grads, alpha=1 - beta1)
         torch._foreach_mul_(exp_avg_sqs, beta2)
@@ -3257,7 +3773,8 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
     optimizer = MuonAdamWHybrid([
         {"params": muon_params, "use_muon": True, "lr": args.muon_lr,
          "momentum": args.muon_momentum, "weight_decay": 0.0,
-         "normuon": args.normuon, "normuon_beta2": args.normuon_beta2},
+         "normuon": args.normuon, "normuon_beta2": args.normuon_beta2,
+         "shard_muon": getattr(args, "shard_muon", True)},
         {"params": adamw_const, "use_muon": False, "lr": args.adamw_lr,
          "weight_decay": args.weight_decay, "betas": betas},
         {"params": adamw_head, "use_muon": False, "lr": args.adamw_lr * head_mult,
@@ -3698,6 +4215,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--muon-lr", type=float, default=4e-3)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument(
+        "--shard-muon", action=argparse.BooleanOptionalAction, default=True,
+        help="shard Muon/NorMuon momentum and Newton-Schulz across DDP ranks and "
+             "exchange bf16 orthogonalized updates (bit-identical to replicated Muon)",
+    )
+    p.add_argument(
         "--normuon", action=argparse.BooleanOptionalAction, default=False,
         help="NorMuon (arXiv:2510.05491): scale every row of the orthogonalized "
              "Muon update by the inverse running RMS of that row's updates, then "
@@ -3985,8 +4507,11 @@ def main() -> None:
         # RoPE caches are immutable and deterministically identical on every
         # rank, so broadcasting them before every forward is unnecessary.  It
         # is also dangerous for rank-0-only validation (see run_val below).
+        # gradient_as_bucket_view avoids copying all fp32 gradients into DDP
+        # buckets every step (saves 202 MB on 50M, 1.76 GB / ~16 ms on 0.6B).
         model = torch.nn.parallel.DistributedDataParallel(
             model, device_ids=[0], broadcast_buffers=False,
+            gradient_as_bucket_view=True,
         )
     if args.compile:
         if args.autotune_gemm:
@@ -4060,20 +4585,56 @@ def main() -> None:
         wandb.define_metric("train/tokens")
         wandb.define_metric("*", step_metric="train/tokens")
 
+    # Packed active-tile attention wins when the 3-D (cdiv(max_seqlen, 128), n_seq)
+    # grid is mostly empty (e.g. BPE-32k: ~84-87% empty); byte-level (~42% empty)
+    # keeps the 3-D grid. Decided once from train_batches so every rank compiles one graph.
+    if train_batches and TRITON_ATTENTION:
+        sample_n = min(len(train_batches), 256)
+        seg_lens_all = np.diff(bounds)
+        max_blks = (global_max_seqlen + 127) // 128
+        old_grid_sum = 0
+        act_tile_sum = 0
+        for b in train_batches[:sample_n]:
+            sl = seg_lens_all[b.start_doc:b.end_doc]
+            old_grid_sum += max_blks * len(sl)
+            act_tile_sum += int(((sl + 127) // 128).sum())
+        use_packed_attn = old_grid_sum > 0 and act_tile_sum < 0.55 * old_grid_sum
+    else:
+        use_packed_attn = False
+
+    # Double-buffered pinned host buffers avoid pageable H2D syncs between steps.
+    _pin_ids = [torch.empty(window, dtype=torch.int64, pin_memory=True) for _ in range(2)]
+    _pin_tgt = [torch.empty(window, dtype=torch.int64, pin_memory=True) for _ in range(2)]
+    _pin_pos = [torch.empty(window, dtype=torch.int64, pin_memory=True) for _ in range(2)]
+    _pin_slot = [0]
+
     def batch_for(w: int):
         packed = train_batches[w] if w >= 0 else PackedBatch(0, 0, 0)
         ids_np, tgt_np, pos, cu = materialize_packed_batch(
             train_docs, packed, window, global_max_seqlen, pad=tok_spec["pad"]
         )
-        ids = torch.from_numpy(ids_np).to(device, non_blocking=True)
-        tgt = torch.from_numpy(tgt_np).to(device, non_blocking=True)
-        pos_t = torch.from_numpy(pos).to(device, non_blocking=True)
-        cu_t = torch.from_numpy(cu).to(device, non_blocking=True)
+        s = _pin_slot[0] & 1
+        _pin_slot[0] += 1
+        _pin_ids[s].copy_(torch.from_numpy(ids_np))
+        _pin_tgt[s].copy_(torch.from_numpy(tgt_np))
+        _pin_pos[s].copy_(torch.from_numpy(pos))
+        ids = _pin_ids[s].to(device, non_blocking=True)
+        tgt = _pin_tgt[s].to(device, non_blocking=True)
+        pos_t = _pin_pos[s].to(device, non_blocking=True)
+        cu_t = torch.from_numpy(cu).pin_memory().to(device, non_blocking=True)
         torch._dynamo.mark_dynamic(cu_t, 0)  # varying segment count (compile trap)
-        return ids, tgt, pos_t, cu_t, packed.real_tokens
+        attn_tiles = None
+        if use_packed_attn:
+            tseq_np, tblk_np = _build_attention_tiles_np(cu, 128)
+            tseq_t = torch.from_numpy(tseq_np).pin_memory().to(device, non_blocking=True)
+            tblk_t = torch.from_numpy(tblk_np).pin_memory().to(device, non_blocking=True)
+            torch._dynamo.mark_dynamic(tseq_t, 0)
+            torch._dynamo.mark_dynamic(tblk_t, 0)
+            attn_tiles = (tseq_t, tblk_t)
+        return ids, tgt, pos_t, cu_t, packed.real_tokens, attn_tiles
 
     def forward_backward(w: int, global_tokens: int):
-        ids, tgt, pos_t, cu_t, real_tokens = batch_for(w)
+        ids, tgt, pos_t, cu_t, real_tokens, attn_tiles = batch_for(w)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
             model_output = model(
                 ids,
@@ -4082,6 +4643,7 @@ def main() -> None:
                 global_max_seqlen,
                 output_router_logits=config.num_experts > 0,
                 targets=tgt,
+                attn_tiles=attn_tiles,
             )
             if config.num_experts > 0:
                 loss_sum, router_logits, selected_experts = model_output
