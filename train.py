@@ -3339,8 +3339,20 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_
     return (out, sq.sum(dim=1)) if rowsq else out
 
 
+# Minimax bf16-safe degree-5 odd polynomials (Amsel et al., arXiv:2505.16932,
+# "The Polar Express"), 5-step schedule with 1.01 safety factor baked in.
+_POLAR_EXPRESS_COEFFS = (
+    (8.156554524902461, -22.48329292557795, 15.878769915207462),
+    (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+    (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+    (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+)
+
+
 def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
-                           row_sq: bool = False, write_out: bool = False):
+                           row_sq: bool = False, write_out: bool = False,
+                           polar_express: bool = False):
     """Orthogonalize a (B, r, c) stack of same-shape matrices (one bmm chain
     per iteration -- the step is kernel-launch-bound on GB10 otherwise).
 
@@ -3365,11 +3377,21 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
     Triton path, or None on the cuBLAS path (the caller then computes it).
     """
     sq = None
-    a, b, c = (3.4445, -4.7750, 2.0315)
+    if polar_express:
+        if steps != len(_POLAR_EXPRESS_COEFFS):
+            raise ValueError(
+                f"polar_express requires steps={len(_POLAR_EXPRESS_COEFFS)}, got {steps}"
+            )
+        coeffs = _POLAR_EXPRESS_COEFFS
+    else:
+        coeffs = ((3.4445, -4.7750, 2.0315),) * steps
     transpose_needed = X.shape[-2] > X.shape[-1]
     if transpose_needed:
         X = X.mT
-    X.div_(X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    if polar_express:
+        X.div_(X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)
+    else:
+        X.div_(X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
     next_X = torch.empty_like(X)
     A = torch.empty(
         X.shape[0], X.shape[1], X.shape[1],
@@ -3378,6 +3400,7 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
     B = torch.empty_like(A)
     use_triton = X.is_cuda and _bmm_epilogue_supported(X.shape[1], X.shape[2])
     for i in range(steps):
+        a, b, c = coeffs[i]
         if use_triton:
             _bmm_epilogue(X, X.mT, A)
             _bmm_epilogue(A, A, B, C=A, alpha=c, beta=b)
@@ -3413,7 +3436,8 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
     def __init__(self, param_groups):
         defaults = dict(lr=1e-4, weight_decay=0.0, use_muon=False, momentum=0.95,
                         nesterov=True, ns_steps=5, betas=(0.9, 0.99), eps=1e-8,
-                        normuon=False, normuon_beta2=0.95, shard_muon=True)
+                        normuon=False, normuon_beta2=0.95, shard_muon=True,
+                        polar_express=False)
         super().__init__(param_groups, defaults)
 
     def load_state_dict(self, state_dict):
@@ -3548,8 +3572,9 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
 
                 # Standard sharded Muon: apply local shard in last NS epilogue AND write bf16 out
                 update = (self._param_ptrs(my_items, my_bs), -lr, (cols, 1))
+                pe_kw = {"polar_express": True} if group.get("polar_express", False) else {}
                 my_ortho = _newtonschulz5_batched(
-                    stacked, steps=group["ns_steps"], update=update, write_out=True
+                    stacked, steps=group["ns_steps"], update=update, write_out=True, **pe_kw,
                 )
                 send_o = my_ortho if my_ortho.is_contiguous() else my_ortho.contiguous()
                 if world_size == 2:
@@ -3596,7 +3621,10 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
             update = None
             if fusable:
                 update = (self._param_ptrs(items, batch_sizes), -lr, (cols, 1))
-            ortho = _newtonschulz5_batched(stacked, steps=group["ns_steps"], update=update)
+            pe_kw = {"polar_express": True} if group.get("polar_express", False) else {}
+            ortho = _newtonschulz5_batched(
+                stacked, steps=group["ns_steps"], update=update, **pe_kw,
+            )
             if ortho is None:  # applied to the parameters in the last NS product
                 continue
             if ndim == 2:
@@ -3649,8 +3677,10 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
     def _normuon_compute(self, group, items, batch_sizes, stacked):
         """Compute orthogonalized updates and per-row NorMuon scales."""
         rows, cols = stacked.shape[-2:]
+        pe_kw = {"polar_express": True} if group.get("polar_express", False) else {}
         ortho, row_sq = _newtonschulz5_batched(
-            stacked, steps=group["ns_steps"], row_sq=True)
+            stacked, steps=group["ns_steps"], row_sq=True, **pe_kw,
+        )
         if row_sq is None:
             row_sq = ortho.float().square().sum(dim=-1)
         row_ms = self._row_ms(items, batch_sizes, rows)
@@ -3774,7 +3804,8 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
         {"params": muon_params, "use_muon": True, "lr": args.muon_lr,
          "momentum": args.muon_momentum, "weight_decay": 0.0,
          "normuon": args.normuon, "normuon_beta2": args.normuon_beta2,
-         "shard_muon": getattr(args, "shard_muon", True)},
+         "shard_muon": getattr(args, "shard_muon", True),
+         "polar_express": getattr(args, "polar_express", False)},
         {"params": adamw_const, "use_muon": False, "lr": args.adamw_lr,
          "weight_decay": args.weight_decay, "betas": betas},
         {"params": adamw_head, "use_muon": False, "lr": args.adamw_lr * head_mult,
@@ -3784,6 +3815,7 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
     ])
     return optimizer, {
         "mode": "mup_muon_hybrid",
+        "polar_express": getattr(args, "polar_express", False),
         "normuon": args.normuon,
         "normuon_beta2": args.normuon_beta2 if args.normuon else None,
         "adamw_beta2": beta2,
@@ -4214,6 +4246,11 @@ def parse_args() -> argparse.Namespace:
     # optimization (4e-3 verified optimal across widths, 2026-07-01)
     p.add_argument("--muon-lr", type=float, default=4e-3)
     p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument(
+        "--polar-express", action=argparse.BooleanOptionalAction, default=False,
+        help="use Polar Express (arXiv:2505.16932) per-step minimax coefficients "
+             "in Muon's 5-step orthogonalization instead of fixed NS5",
+    )
     p.add_argument(
         "--shard-muon", action=argparse.BooleanOptionalAction, default=True,
         help="shard Muon/NorMuon momentum and Newton-Schulz across DDP ranks and "

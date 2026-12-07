@@ -463,6 +463,66 @@ class CudaGroupedMMTest(unittest.TestCase):
             torch.testing.assert_close(p_.detach(), t_.detach(), rtol=0.0, atol=0.0)
         self.assertEqual(tuple(opt.state[live[1]]["row_ms"].shape), (2, 256))
 
+    def test_polar_express_triton_matches_cublas_and_improves_orthogonality(self):
+        torch.manual_seed(0)
+        for shape in ((2, 512, 512), (2, 512, 1536), (2, 1536, 512)):
+            g = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+            out_triton = train._newtonschulz5_batched(g.clone(), steps=5, polar_express=True)
+            orig = train._bmm_epilogue_supported
+            train._bmm_epilogue_supported = lambda r, c: False
+            try:
+                out_cublas = train._newtonschulz5_batched(g.clone(), steps=5, polar_express=True)
+            finally:
+                train._bmm_epilogue_supported = orig
+            torch.testing.assert_close(out_triton, out_cublas, rtol=0.0, atol=0.0)
+
+            out_ns5 = train._newtonschulz5_batched(g.clone(), steps=5, polar_express=False)
+
+            def ortho_err(O):
+                m = O[0].float()
+                if m.shape[0] > m.shape[1]:
+                    m = m.T
+                eye = torch.eye(m.shape[0], device=m.device)
+                return (m @ m.T - eye).norm().item() / (m.shape[0] ** 0.5)
+
+            self.assertLess(ortho_err(out_triton), ortho_err(out_ns5))
+
+        zeros = torch.zeros((2, 512, 512), device="cuda", dtype=torch.bfloat16)
+        out_zero = train._newtonschulz5_batched(zeros, steps=5, polar_express=True)
+        self.assertTrue(torch.isfinite(out_zero).all())
+        torch.testing.assert_close(out_zero, torch.zeros_like(out_zero), rtol=0.0, atol=0.0)
+        with self.assertRaises(ValueError):
+            train._newtonschulz5_batched(zeros.clone(), steps=4, polar_express=True)
+
+    def test_polar_express_optimizer_fused_and_normuon(self):
+        shapes = ((1536, 512), (512, 768), (2, 256, 512))
+
+        def run(fused, normuon=False):
+            torch.manual_seed(1)
+            params = [torch.nn.Parameter(torch.randn(*s_, device="cuda")) for s_ in shapes]
+            for p_ in params:
+                p_.grad = torch.randn_like(p_)
+            opt = train.MuonAdamWHybrid([{
+                "params": params, "use_muon": True, "lr": 0.02,
+                "polar_express": True, "normuon": normuon,
+            }])
+            orig = train._newtonschulz5_batched
+            if not fused:
+                train._newtonschulz5_batched = (
+                    lambda x, steps=5, update=None, **kw: orig(x, steps, **kw)
+                )
+            try:
+                for _ in range(2):
+                    opt.step()
+            finally:
+                train._newtonschulz5_batched = orig
+            return [p_.detach() for p_ in params]
+
+        for f, r in zip(run(True), run(False)):
+            torch.testing.assert_close(f, r, rtol=0.0, atol=0.0)
+        for a, b in zip(run(True, normuon=True), run(True, normuon=True)):
+            torch.testing.assert_close(a, b, rtol=0.0, atol=0.0)
+
     def test_output_scatter_matches_inverse_gather(self):
         torch.manual_seed(0)
         num_tokens, top_k, hidden_dim = 256, 2, 128

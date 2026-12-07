@@ -1,5 +1,31 @@
 # Changes
 
+## 2026-12-07 — Polar Express Newton-Schulz coefficients (`--polar-express`)
+
+- **`--polar-express`** (off by default) swaps the fixed 5-step Newton-Schulz
+  quintic `(3.4445, -4.7750, 2.0315)` in `_newtonschulz5_batched` for the
+  per-step minimax `bf16`-safe Polar Express schedule (Amsel et al.,
+  arXiv:2505.16932), with the `1.02 * norm + 1e-6` initial norm cushion.
+  Uses the exact same three Triton `_bmm_epilogue` GEMMs per iteration (zero
+  extra FLOPs or VRAM, bit-identical to cuBLAS across all 50M shapes) and
+  composes with both `--shard-muon` and `--normuon`.
+- **Result** (default 50M model, 1B tokens of `fineweb_1b`, one GB10 each,
+  the same seed and batches, `--polar-express` the only difference):
+
+  | | NS5 (default) | `--polar-express` |
+  | --- | ---: | ---: |
+  | final val loss | `0.77015` | **`0.76939`** (`-0.00075`) |
+  | final val bpb | `1.11197` | **`1.11088`** (`-0.00109`) |
+  | val checkpoints won | 0 / 20 | **20 / 20** |
+
+  Ahead at all 20 validation points (`-0.0011` to `-0.0024` nats through 60%,
+  `-0.0005` to `-0.0008` through cooldown), reaching NS5's final val loss at
+  ~step 20,230 of 20,644 (~2.0% fewer steps). One seed per arm, default
+  hyperparameters unchanged.
+- **Tests**: Triton vs cuBLAS bit-identical parity on square/wide/tall shapes,
+  orthogonality improvement over NS5, zero-matrix safety, step-count
+  validation, and fused vs unfused + `--normuon` optimizer parity.
+
 ## 2026-12-07 — Multi-node DDP, optimizer, wide-MLP, and BPE-32k kernel speedups
 
 `nsys` kernel traces across two GB10s (50M dense bf16 / `--fp8-mlp` / BPE-32k,
