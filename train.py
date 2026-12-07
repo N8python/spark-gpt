@@ -1596,7 +1596,7 @@ def _expert_tile(OFFS, pid, N, E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: 
     m_tile = 0
     n_tile = 0
     rows_e = 0
-    for e in tl.static_range(E):
+    for e in range(E):  # runtime loop: tl.static_range blows up torch.compile at E >= 16
         end = tl.load(OFFS + e)
         n_rows = end - row_start
         n_m = tl.cdiv(n_rows, BLOCK_M)
@@ -1805,7 +1805,7 @@ def _expert_chunk(OFFS, cid, CH: tl.constexpr, E: tl.constexpr):
     expert = 0
     rs = 0
     re = 0
-    for e in tl.static_range(E):
+    for e in range(E):  # runtime loop: tl.static_range blows up torch.compile at E >= 16
         end = tl.load(OFFS + e)
         n = tl.cdiv(end - row_start, CH)
         if (not found) and (cid < n):
