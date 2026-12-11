@@ -13,7 +13,7 @@ class TrainingFastPathsTest(unittest.TestCase):
         # Include an odd number of tiles, a non-contiguous input, and the
         # 64-column tail allowed by _bmm_epilogue_supported.
         torch.manual_seed(58)
-        for rows, cols in [(128, 192), (192, 512), (384, 576), (512, 1536), (1024, 1024)]:
+        for rows, cols in [(96, 512), (128, 192), (192, 512), (384, 576), (512, 1536), (1024, 1024)]:
             for tall in (True, False):
                 with self.subTest(rows=rows, cols=cols, tall=tall):
                     shape = (2, cols, rows) if tall else (2, rows, cols)
@@ -76,7 +76,8 @@ class TrainingFastPathsTest(unittest.TestCase):
         torch.manual_seed(27)
         # Adjacent empty experts, entirely unused first/last experts, one hot
         # expert, non-power-of-two counts and partial tiles on both axes.
-        for dim, inter, experts, k in [(256, 192, 17, 8), (384, 128, 9, 4), (128, 64, 7, 2)]:
+        for dim, inter, experts, k in [(256, 192, 17, 8), (256, 96, 19, 8),
+                                       (384, 128, 9, 4), (128, 64, 7, 2)]:
             with self.subTest(dim=dim, inter=inter, experts=experts):
                 n = 1031
                 cfg = train.ModelConfig(hidden_size=dim, num_experts=experts,
