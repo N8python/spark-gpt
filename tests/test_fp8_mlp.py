@@ -8,12 +8,19 @@ import train
 
 class FP8MLPBlockTest(unittest.TestCase):
     def test_fp8_mlp_block_tracks_fp32_reference(self):
+        self._check(256, 1000)
+
+    def test_wide_fp8_transposed_gradients_and_padded_norm(self):
+        self._check(768, 1024)
+        self._check(1536, 256)
+
+    def _check(self, dim, rows):
         if train.triton is None or not torch.cuda.is_available():
             self.skipTest("CUDA + triton are required")
         torch.manual_seed(0)
         config = train.ModelConfig(
-            vocab_size=train.VOCAB_SIZE, hidden_size=256, num_hidden_layers=1,
-            intermediate_size=768, num_attention_heads=2, num_key_value_heads=1,
+            vocab_size=train.VOCAB_SIZE, hidden_size=dim, num_hidden_layers=1,
+            intermediate_size=dim * 3, num_attention_heads=2, num_key_value_heads=1,
             head_dim=128, max_position_embeddings=512,
         )
         block = train.Block(config, 0).cuda().train()
@@ -21,9 +28,8 @@ class FP8MLPBlockTest(unittest.TestCase):
             block.post_attention_layernorm.weight.uniform_(0.5, 1.5)
             block.mlp.gate_up_proj.weight.normal_(0, 0.05)
             block.mlp.down_proj.weight.normal_(0, 0.05)
-        rows = 1000  # not a multiple of any tile size
-        h = torch.randn(rows, 256, device="cuda").to(torch.bfloat16)
-        probe = torch.randn(rows, 256, device="cuda")
+        h = torch.randn(rows, dim, device="cuda").to(torch.bfloat16)
+        probe = torch.randn(rows, dim, device="cuda")
         params = [block.post_attention_layernorm.weight, block.mlp.gate_up_proj.weight,
                   block.mlp.down_proj.weight]
 

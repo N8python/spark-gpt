@@ -62,8 +62,8 @@ Hard-won GB10 (sm_121) facts -- do not relearn these:
     loses to aten on the 2d x 3d expert shapes; its prologue-fusion heuristics
     refuse the SwiGLU backward (reads > writes, fp32 math), so only the
     forward fusion is reachable through the compiler.
-  * fp8 is a net loss at dim 1024 (dynamic-scaling casts are bandwidth-bound;
-    273 GB/s). Revisit at dim >= 2048.
+  * With --fp8-mlp, activation scales are delayed and conversions fused.
+    Avoid separate dynamic casts of full activation tensors on GB10.
   * Embedding is not autocast by PyTorch. Cast its output to the active
     autocast dtype once or every residual add promotes back to fp32; keeping
     the 0.6B residual stream in bf16 improved throughput by ~9% on GB10.
@@ -1223,9 +1223,9 @@ def _use_fp8_mlp(block, h: torch.Tensor) -> bool:
             and h.is_cuda and h.dtype == torch.bfloat16):
         return False  # checked first: sparse blocks' mlp has no down_proj
     d, inter = h.shape[1], block.mlp.down_proj.weight.shape[1]
-    # the norm kernels tile a whole row (power-of-two hidden size); the GEMM grids
-    # assume 128-divisible hidden and intermediate sizes
-    return d % 128 == 0 and d & (d - 1) == 0 and inter % 128 == 0
+    # Only the norm kernels pad their feature tile. The GEMM grids
+    # need full 128-column tiles in both projections.
+    return d % 128 == 0 and (d <= 2048 or (d & (d - 1)) == 0) and inter % 128 == 0
 
 
 _FP8_CONST_CACHE: dict = {}
@@ -1283,16 +1283,16 @@ def _fp8_quantize_weight(w: torch.Tensor):
 
 @triton.jit
 def _fp8_norm_quant_kernel(H, NW, X8, X8T, RSTD, SC, AMAX, T,
-                           EPS: tl.constexpr, D: tl.constexpr, BLOCK_T: tl.constexpr):
+                           EPS: tl.constexpr, D: tl.constexpr, PAD_D: tl.constexpr, BLOCK_T: tl.constexpr):
     """x8 = e4m3(rmsnorm(h) * w * scale_x), written row-major for the forward GEMM and
     transposed (token-contiguous) for the weight gradient, whose fp8 MMA wants its
     reduction dim contiguous; rstd kept for the backward."""
     rt = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
-    rd = tl.arange(0, D)
-    m = (rt < T)[:, None]
+    rd = tl.arange(0, PAD_D)
+    m = (rt < T)[:, None] & (rd < D)[None, :]
     h = tl.load(H + rt[:, None] * D + rd[None, :], mask=m, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(h * h, 1) / D + EPS)
-    n = h * rstd[:, None] * tl.load(NW + rd)[None, :]
+    n = h * rstd[:, None] * tl.load(NW + rd, mask=rd < D, other=0.0)[None, :]
     q = tl.load(SC)
     x8 = tl.clamp(n * q, -448.0, 448.0).to(tl.float8e4nv)
     tl.store(X8 + rt[:, None] * D + rd[None, :], x8, mask=m)
@@ -1302,7 +1302,7 @@ def _fp8_norm_quant_kernel(H, NW, X8, X8T, RSTD, SC, AMAX, T,
 
 
 @triton.jit
-def _fp8_swiglu_fwd_kernel(X8, W8, SC, WS, GU8, H8, AMAX, T, K, I,
+def _fp8_swiglu_fwd_kernel(X8, W8, SC, WS, GU8, H8, HT8, AMAX, T, K, I,
                            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
                            GROUP_M: tl.constexpr):
     """gu = x8 @ W8^T (fp8 MMA, fp32 acc); g, u rounded to bf16 as in the bf16 path;
@@ -1340,7 +1340,10 @@ def _fp8_swiglu_fwd_kernel(X8, W8, SC, WS, GU8, H8, AMAX, T, K, I,
     gu_ptrs = GU8 + rm[:, None] * (2 * I) + rn[None, :]
     tl.store(gu_ptrs, tl.clamp(g * q_gu, -448.0, 448.0).to(tl.float8e4nv), mask=m)
     tl.store(gu_ptrs + I, tl.clamp(u * q_gu, -448.0, 448.0).to(tl.float8e4nv), mask=m)
-    tl.store(H8 + rm[:, None] * I + rn[None, :], tl.clamp(h * q_h, -448.0, 448.0).to(tl.float8e4nv), mask=m)
+    h8 = tl.clamp(h * q_h, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(H8 + rm[:, None] * I + rn[None, :], h8, mask=m)
+    if HT8 is not None:
+        tl.store(HT8 + rn[None, :] * T + rm[:, None], h8, mask=m)
     tl.atomic_max(AMAX + 1, tl.maximum(tl.max(tl.abs(g)), tl.max(tl.abs(u))))
     tl.atomic_max(AMAX + 2, tl.max(tl.abs(h)))
 
@@ -1376,7 +1379,7 @@ def _fp8_down_fwd_kernel(H8, WD8, RES, Y, SC, WS, T, N, K,
 
 
 @triton.jit
-def _fp8_down_dgrad_swiglu_kernel(DY, WD, GU8, DGU8, SC, AMAX, T, K, I,
+def _fp8_down_dgrad_swiglu_kernel(DY, WD, GU8, DGU8, DGT8, SC, AMAX, T, K, I,
                                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                                   BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr):
     """dh = dy @ Wd (bf16 MMA: at K = d an in-register e5m2 cast of dy costs more than
@@ -1418,8 +1421,14 @@ def _fp8_down_dgrad_swiglu_kernel(DY, WD, GU8, DGU8, SC, AMAX, T, K, I,
     d_gate = dh * u * (sig * (1.0 + g * (1.0 - sig)))
     d_up = dh * g * sig
     out_ptrs = DGU8 + rm[:, None] * (2 * I) + rn[None, :]
-    tl.store(out_ptrs, tl.clamp(d_gate * q, -57344.0, 57344.0).to(tl.float8e5), mask=m)
-    tl.store(out_ptrs + I, tl.clamp(d_up * q, -57344.0, 57344.0).to(tl.float8e5), mask=m)
+    dg8 = tl.clamp(d_gate * q, -57344.0, 57344.0).to(tl.float8e5)
+    du8 = tl.clamp(d_up * q, -57344.0, 57344.0).to(tl.float8e5)
+    tl.store(out_ptrs, dg8, mask=m)
+    tl.store(out_ptrs + I, du8, mask=m)
+    if DGT8 is not None:
+        tr = DGT8 + rn[None, :] * T + rm[:, None]
+        tl.store(tr, dg8, mask=m)
+        tl.store(tr + I * T, du8, mask=m)
     tl.atomic_max(AMAX + 3, tl.maximum(tl.max(tl.abs(d_gate)), tl.max(tl.abs(d_up))))
 
 
@@ -1458,22 +1467,22 @@ def _fp8_mm_kernel(A, B, OUT, SA, SB, M, N, K, stride_am, stride_ak, stride_bk, 
 
 @triton.jit
 def _fp8_norm_bwd_kernel(H, RSTD, DXN, DY, NW, DH, DNW, T,
-                         D: tl.constexpr, BLOCK_T: tl.constexpr):
+                         D: tl.constexpr, PAD_D: tl.constexpr, BLOCK_T: tl.constexpr):
     """dh = dy + rmsnorm backward of dxn; per-program partial norm-weight grads."""
     pid = tl.program_id(0)
     rt = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    rd = tl.arange(0, D)
-    m = (rt < T)[:, None]
+    rd = tl.arange(0, PAD_D)
+    m = (rt < T)[:, None] & (rd < D)[None, :]
     off = rt[:, None] * D + rd[None, :]
     h = tl.load(H + off, mask=m, other=0.0).to(tl.float32)
     r = tl.load(RSTD + rt, mask=rt < T, other=0.0)
     g = tl.load(DXN + off, mask=m, other=0.0).to(tl.float32)
-    gw = g * tl.load(NW + rd)[None, :]
+    gw = g * tl.load(NW + rd, mask=rd < D, other=0.0)[None, :]
     s = tl.sum(gw * h, 1)
     dh = gw * r[:, None] - h * (s * r * r * r * (1.0 / D))[:, None]
     dh += tl.load(DY + off, mask=m, other=0.0).to(tl.float32)
     tl.store(DH + off, dh.to(tl.bfloat16), mask=m)
-    tl.store(DNW + pid * D + rd, tl.sum(g * (h * r[:, None]), 0))
+    tl.store(DNW + pid * D + rd, tl.sum(g * (h * r[:, None]), 0), mask=rd < D)
 
 
 @triton.jit
@@ -1516,7 +1525,15 @@ def _fp8_wgrad(a, b, sa, sb, a_bf16, *, BLOCK_R=64, BLOCK_M=128, BLOCK_N=128, sp
     return out.sum(0) if splits > 1 else out[0]
 
 
-FP8_NORM_BLOCK_T = 16
+@triton.jit
+def _fp8_quantize_dy_transposed_kernel(DY, DYT, Q, D: tl.constexpr, T: tl.constexpr,
+                                       BM: tl.constexpr, BN: tl.constexpr):
+    """Fuse dy's e5m2 conversion and transpose for the down weight gradient."""
+    pid = tl.program_id(0)
+    n = pid % (D // BN) * BN + tl.arange(0, BN)
+    m = pid // (D // BN) * BM + tl.arange(0, BM)
+    dy = tl.load(DY + m[:, None] * D + n[None, :]).to(tl.float32) * tl.load(Q)
+    tl.store(DYT + n[None, :] * T + m[:, None], tl.clamp(dy, -57344.0, 57344.0).to(tl.float8e5))
 
 
 class _FP8MLPBlock(torch.autograd.Function):
@@ -1534,16 +1551,24 @@ class _FP8MLPBlock(torch.autograd.Function):
         x8 = torch.empty(T_, D, device=dev, dtype=torch.float8_e4m3fn)
         x8t = torch.empty(D, T_, device=dev, dtype=torch.float8_e4m3fn)
         rstd = torch.empty(T_, device=dev, dtype=torch.float32)
-        _fp8_norm_quant_kernel[(triton.cdiv(T_, 32),)](
-            h, norm_w, x8, x8t, rstd, scale, amax, T_, EPS=eps, D=D, BLOCK_T=32,
-            num_warps=8)
+        # Bound register use at wide and non-power-of-two shapes.
+        pad_d = triton.next_power_of_2(D)
+        fwd_rows = min(32, max(1, 32768 // pad_d))
+        _fp8_norm_quant_kernel[(triton.cdiv(T_, fwd_rows),)](
+            h, norm_w, x8, x8t, rstd, scale, amax, T_, EPS=eps,
+            D=D, PAD_D=pad_d, BLOCK_T=fwd_rows, num_warps=8)
         w8, q_gu = _fp8_quantize_weight(w_gu)
         wd8, q_d = _fp8_quantize_weight(w_down)
         wscale = torch.stack((q_gu, q_d)).float()
         gu8 = torch.empty(T_, 2 * I, device=dev, dtype=torch.float8_e4m3fn)
         h8 = torch.empty(T_, I, device=dev, dtype=torch.float8_e4m3fn)
+        # For wide projections cuBLAS wins on both weight gradients if both
+        # operands are contiguous along T. Write the second layout while
+        # each tile is in registers. Save only the transposed h8 for backward.
+        transposed = D >= 768 and T_ % 64 == 0
+        h8t = torch.empty(I, T_, device=dev, dtype=h8.dtype) if transposed else None
         _fp8_swiglu_fwd_kernel[(triton.cdiv(T_, 128) * (I // 64),)](
-            x8, w8, scale, wscale, gu8, h8, amax, T_, D, I,
+            x8, w8, scale, wscale, gu8, h8, h8t, amax, T_, D, I,
             BLOCK_M=128, BLOCK_N=64, BLOCK_K=64, GROUP_M=8, num_warps=4, num_stages=4)
         y = torch.empty_like(h)
         _fp8_down_fwd_kernel[(triton.cdiv(T_, 128) * (D // 64),)](
@@ -1551,7 +1576,8 @@ class _FP8MLPBlock(torch.autograd.Function):
             BLOCK_M=128, BLOCK_N=64, BLOCK_K=128, GROUP_M=8, num_warps=4, num_stages=3)
         # fp8 MMA wants K-contiguous operands: the dgrad's B is W8^T (tiny, copied here)
         ctx.save_for_backward(h, norm_w, w_down.to(torch.bfloat16), x8t, rstd,
-                              w8.t().contiguous(), wscale, gu8, h8, scale, amax)
+                              w8.t().contiguous(), wscale, gu8, h8t if transposed else h8, scale, amax)
+        ctx.transposed = transposed
         return y
 
     @staticmethod
@@ -1562,22 +1588,35 @@ class _FP8MLPBlock(torch.autograd.Function):
         I = wd.shape[1]
         dev = h.device
         dgu8 = torch.empty(T_, 2 * I, device=dev, dtype=torch.float8_e5m2)
+        dgu8t = torch.empty(2 * I, T_, device=dev, dtype=dgu8.dtype) if ctx.transposed else None
         _fp8_down_dgrad_swiglu_kernel[(triton.cdiv(T_, 64) * (I // 64),)](
-            dy, wd, gu8, dgu8, scale, amax, T_, D, I,
+            dy, wd, gu8, dgu8, dgu8t, scale, amax, T_, D, I,
             BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=4)
         # plain fp8 GEMM, no epilogue: cuBLAS beats the Triton kernel here (1.07 vs 1.42 ms)
         dxn = torch._scaled_mm(dgu8, w8t.t(), scale_a=1.0 / scale[3], scale_b=1.0 / wscale[0],
                                out_dtype=torch.bfloat16, use_fast_accum=False)
         dh = torch.empty_like(h)
-        n_prog = triton.cdiv(T_, FP8_NORM_BLOCK_T)
+        pad_d = triton.next_power_of_2(D)
+        bwd_rows = min(16, max(1, 16384 // pad_d))
+        n_prog = triton.cdiv(T_, bwd_rows)
         dnw = torch.empty(n_prog, D, device=dev, dtype=torch.float32)
         _fp8_norm_bwd_kernel[(n_prog,)](
-            h, rstd, dxn, dy, norm_w, dh, dnw, T_, D=D, BLOCK_T=FP8_NORM_BLOCK_T, num_warps=4)
-        dwd = _fp8_wgrad(dy, h8, scale[4:], scale[2:], True, BLOCK_R=32)
-        dwgu = torch.empty(2 * I, D, device=dev, dtype=torch.float32)
-        _fp8_mm_kernel[((2 * I) // 128 * (D // 128),)](  # d_gu^T @ x8, A read transposed
-            dgu8, x8t, dwgu, scale[3:], scale[0:], 2 * I, D, T_, 1, 2 * I, 1, T_,
-            BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, num_warps=4, num_stages=3)
+            h, rstd, dxn, dy, norm_w, dh, dnw, T_,
+            D=D, PAD_D=pad_d, BLOCK_T=bwd_rows, num_warps=8)
+        if ctx.transposed:
+            dy8t = torch.empty(D, T_, device=dev, dtype=torch.float8_e5m2)
+            _fp8_quantize_dy_transposed_kernel[(T_ // 64 * (D // 128),)](
+                dy, dy8t, scale[4:], D, T_, 64, 128, num_warps=4)
+            dwd = torch._scaled_mm(dy8t, h8.t(), scale_a=1.0 / scale[4], scale_b=1.0 / scale[2],
+                                    out_dtype=torch.float32, use_fast_accum=False)
+            dwgu = torch._scaled_mm(dgu8t, x8t.t(), scale_a=1.0 / scale[3], scale_b=1.0 / scale[0],
+                                     out_dtype=torch.float32, use_fast_accum=False)
+        else:
+            dwd = _fp8_wgrad(dy, h8, scale[4:], scale[2:], True, BLOCK_R=32)
+            dwgu = torch.empty(2 * I, D, device=dev, dtype=torch.float32)
+            _fp8_mm_kernel[((2 * I) // 128 * (D // 128),)](  # d_gu^T @ x8, A read transposed
+                dgu8, x8t, dwgu, scale[3:], scale[0:], 2 * I, D, T_, 1, 2 * I, 1, T_,
+                BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, num_warps=4, num_stages=3)
         return dh, dnw.sum(0), dwgu, dwd, None, None, None
 
 
