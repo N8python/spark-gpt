@@ -38,7 +38,7 @@ class TrainingFastPathsTest(unittest.TestCase):
         for dim, inter in [(256, 768), (384, 1152), (512, 1536), (768, 2304),
                            (1024, 3072), (1536, 4608), (512, 640)]:
             with self.subTest(dim=dim, inter=inter):
-                rows = 320
+                rows = 384 if dim == 512 and inter == 1536 else 320
                 h = torch.randn(rows, dim, device="cuda", dtype=torch.bfloat16)
                 scale = torch.rand(dim, device="cuda") + 0.5
                 gate_up = torch.randn(2 * inter, dim, device="cuda") * dim ** -0.5
@@ -54,10 +54,10 @@ class TrainingFastPathsTest(unittest.TestCase):
                     if mode == "fp32":
                         z = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
                         g, u = F.linear(z * gain, gu).chunk(2, -1)
-                        y = F.linear(F.silu(g) * u, wd)
+                        y = x + F.linear(F.silu(g) * u, wd)
                     elif mode == "old":
                         z = train._NormSwiGLU.apply(x, gain, gu, 1e-6)
-                        y = F.linear(z, wd.bfloat16())
+                        y = x + F.linear(z, wd.bfloat16())
                     else:
                         y = train._NormSwiGLU.apply(x, gain, gu, 1e-6, wd)
                     return (y.detach(), *torch.autograd.grad(y, params, probe.to(y.dtype)))

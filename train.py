@@ -967,7 +967,7 @@ def _use_fused_norm_qkv(attn, x: torch.Tensor) -> bool:
     # Only the whole-row dgrad kernel needs a power-of-two input width.
     # The forward tiles 128 columns and the other backward path uses mm.
     return (FUSED_NORM_QKV and TRITON_ATTENTION and _use_fused_qk_rope(x, attn.head_dim)
-            and d % 64 == 0 and d <= 2048
+            and x.is_contiguous() and d % 64 == 0 and d <= 2048
             and attn.qkv_proj.weight.shape[0] % 128 == 0)
 
 
@@ -1010,29 +1010,57 @@ def _norm_qkv_fwd_kernel(X, WT, QKV, RSTD, T, N, EPS: tl.constexpr, K: tl.conste
 
 
 @triton.jit
-def _norm_qkv_dgrad_kernel(G, W, X, RSTD, DH, DX, T, N, K: tl.constexpr,
-                           BLOCK_M: tl.constexpr, BLOCK_R: tl.constexpr):
-    """dx = dh + P - (rstd^2 / K) * x * rowsum(x * P), P = G' @ W', G' = rstd * dqkv
-    (the attention backward scales the rows as it stores dqkv): the qkv dgrad, the
-    input RMSNorm backward and the residual-gradient add in one pass. Each program
-    owns BLOCK_M whole rows, since the norm backward reduces over the full row of P."""
+def _norm_dgrad_kernel(G, W, X, RSTD, DH, DX, T, N: tl.constexpr, K: tl.constexpr,
+                       BLOCK_M: tl.constexpr, BLOCK_R: tl.constexpr,
+                       ALIGNED: tl.constexpr, ROUND_P: tl.constexpr):
+    """dx = dh + p - (rstd^2 / K) * x * rowsum(x * p), p = G' @ W'.
+    G' already includes rstd and W' the RMSNorm gain. Each program
+    computes whole rows, including the residual gradient. For the MLP
+    keep the bf16 rounding of the standalone p matrix product."""
     rm = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     rk = tl.arange(0, K)
     rr = tl.arange(0, BLOCK_R)
-    m = (rm < T)[:, None]
-    g_ptrs = G + rm[:, None] * N + rr[None, :]
-    w_ptrs = W + rr[:, None] * K + rk[None, :]
+    mask = (rm < T)[:, None]
     acc = tl.zeros((BLOCK_M, K), dtype=tl.float32)
-    for _ in range(0, N, BLOCK_R):
-        acc = tl.dot(tl.load(g_ptrs, mask=m, other=0.0), tl.load(w_ptrs), acc)
-        g_ptrs += BLOCK_R
-        w_ptrs += BLOCK_R * K
+    for j in range(0, N, BLOCK_R):
+        g = G + rm[:, None] * N + j + rr[None, :]
+        w = W + (j + rr[:, None]) * K + rk[None, :]
+        if ALIGNED:
+            grad = tl.load(g)
+        else:
+            grad = tl.load(g, mask=mask, other=0.0)
+        acc = tl.dot(grad, tl.load(w), acc)
     off = rm[:, None] * K + rk[None, :]
-    x = tl.load(X + off, mask=m, other=0.0).to(tl.float32)
-    r = tl.load(RSTD + rm, mask=rm < T, other=0.0)
-    coef = r * r * tl.sum(x * acc, 1) / K
-    dh = tl.load(DH + off, mask=m, other=0.0).to(tl.float32)
-    tl.store(DX + off, (dh + acc - coef[:, None] * x).to(tl.bfloat16), mask=m)
+    if ROUND_P:
+        acc = acc.to(tl.bfloat16).to(tl.float32)
+    if ALIGNED:
+        x = tl.load(X + off)
+        r = tl.load(RSTD + rm)
+    else:
+        x = tl.load(X + off, mask=mask, other=0.0)
+        r = tl.load(RSTD + rm, mask=rm < T, other=0.0)
+    coef = r * r * tl.sum(x.to(tl.float32) * acc, 1) / K
+    if ALIGNED:
+        # Reload through L2 after the reduction. Keeping all 64 x 512
+        # elements live across it spills the MMA accumulator on GB10.
+        x = tl.load(X + off, cache_modifier=".cg")
+        out = acc - coef[:, None] * x.to(tl.float32)
+        out += tl.load(DH + off).to(tl.float32)
+        tl.store(DX + off, out)
+    else:
+        dh = tl.load(DH + off, mask=mask, other=0.0).to(tl.float32)
+        tl.store(DX + off, dh + acc - coef[:, None] * x.to(tl.float32), mask=mask)
+
+
+def _norm_dgrad(g, w, x, rstd, dh, *, round_p):
+    rows, dim = x.shape
+    dx = torch.empty_like(x)
+    bm = 64 if dim == 512 else 32
+    _norm_dgrad_kernel[(triton.cdiv(rows, bm),)](
+        g, w, x, rstd, dh, dx, rows, g.shape[1], K=dim,
+        BLOCK_M=bm, BLOCK_R=32, ALIGNED=rows % bm == 0, ROUND_P=round_p,
+        num_warps=8, num_stages=3)
+    return dx
 
 
 @triton.jit
@@ -1108,10 +1136,7 @@ def _norm_qkv_qk_rope_fwd_kernel(
 
 NORM_QKV_FWD_CFG = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
 NORM_QKV_QK_ROPE_FWD_CFG = dict(BLOCK_M=64, BLOCK_K=32, num_warps=4, num_stages=4)
-NORM_QKV_DGRAD_CFG = dict(BLOCK_M=32, BLOCK_R=32, num_warps=8, num_stages=3)
-# The whole-row dgrad tile keeps BLOCK_M small, so every 32 rows re-read all of W'. At
-# hidden 512 that still beats GEMM + norm backward (1.25 vs 1.69 ms/layer); at 1024
-# (qkv 4096) it loses (8.2 vs 6.0 ms), and the backward uses the two-pass form.
+# A whole-row accumulator pays off up to 512 features on GB10.
 NORM_QKV_FUSED_DGRAD_MAX_D = 512
 
 
@@ -1181,10 +1206,7 @@ class _NormQKVAttention(torch.autograd.Function):
             qk_norm=(qkv, rstd, q_weight, k_weight, cos_table, sin_table, position_ids),
             row_scale=rstd_in, attn_tiles=attn_tiles)
         if D <= NORM_QKV_FUSED_DGRAD_MAX_D and (D & (D - 1)) == 0:
-            dx = torch.empty_like(x)
-            cfg = NORM_QKV_DGRAD_CFG
-            _norm_qkv_dgrad_kernel[(triton.cdiv(T_, cfg["BLOCK_M"]),)](
-                dqkv, wp, x, rstd_in, dh, dx, T_, N, K=D, **cfg)
+            dx = _norm_dgrad(dqkv, wp, x, rstd_in, dh, round_p=False)
         else:  # same math as a GEMM + one compiled norm-backward pass (see the constant)
             p = (dqkv @ wp).float()
             xf = x.float()
@@ -1982,28 +2004,35 @@ def _use_fused_swiglu(x: torch.Tensor) -> bool:
 @triton.jit
 def _swiglu_gemm_kernel(
     X, W, OFFS, TOK, GU, H, RSTD,
-    K, I,
+    K: tl.constexpr, I: tl.constexpr,
     stride_xr, stride_xk,
     stride_we, stride_wn, stride_wk,
     stride_gur, stride_gun,
     stride_hr, stride_hn,
     E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr, WRITE_GU: tl.constexpr, NORM: tl.constexpr,
-    GATHER: tl.constexpr, EPS: tl.constexpr,
+    GATHER: tl.constexpr, EPS: tl.constexpr, DENSE_ROWS: tl.constexpr,
 ):
     """gate_up = x @ W_e^T per group, SwiGLU in the epilogue. With NORM, x is the
     raw input of an RMSNorm whose weight is folded into W: the row sum of squares
     accumulates from the x tiles the MMA reads and gate_up is scaled by rstd
     before rounding (rstd stored to RSTD by the n_tile == 0 programs)."""
-    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
-        OFFS, tl.program_id(0), I, E, BLOCK_M, BLOCK_N, GROUP_M)
-    if not found:
-        return
+    if DENSE_ROWS > 0:
+        # The aligned dense case has neither ragged rows nor tile tails.
+        pid = tl.program_id(0)
+        num_n: tl.constexpr = I // BLOCK_N
+        expert, row_start, rows_e = 0, 0, DENSE_ROWS
+        m_tile, n_tile = pid // num_n, pid % num_n
+    else:
+        found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
+            OFFS, tl.program_id(0), I, E, BLOCK_M, BLOCK_N, GROUP_M)
+        if not found:
+            return
     # ---- main loop -------------------------------------------------------
     rm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
     rn = n_tile * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
-    row_mask = rm < rows_e
+    row_mask = tl.full((BLOCK_M,), True, tl.int1) if DENSE_ROWS > 0 else rm < rows_e
     x_rows = row_start + rm
     if GATHER:
         x_rows = tl.load(TOK + x_rows, mask=row_mask, other=0).to(tl.int32)
@@ -2013,9 +2042,9 @@ def _swiglu_gemm_kernel(
     acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     ss = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    n_mask = rn < I
+    n_mask = tl.full((BLOCK_N,), True, tl.int1) if DENSE_ROWS > 0 else rn < I
     for k0 in range(0, K, BLOCK_K):
-        k_mask = (k0 + rk) < K
+        k_mask = tl.full((BLOCK_K,), True, tl.int1) if DENSE_ROWS > 0 else (k0 + rk) < K
         x = tl.load(x_ptrs, mask=row_mask[:, None] & k_mask[None, :], other=0.0)
         if NORM:
             xf = x.to(tl.float32)
@@ -2059,7 +2088,10 @@ def _swiglu_gemm(x, w, offs, *, token_index=None, write_gu=True, rstd=None, eps=
     I = twoI // 2
     gu = torch.empty(R, twoI, device=x.device, dtype=x.dtype) if write_gu else None
     h = torch.empty(R, I, device=x.device, dtype=x.dtype)
-    max_tiles = (triton.cdiv(R, BLOCK_M) + E) * triton.cdiv(I, BLOCK_N)
+    dense = (rstd is not None and E == 1 and token_index is None and R % BLOCK_M == 0
+             and I % BLOCK_N == 0 and K % BLOCK_K == 0)
+    max_tiles = (R // BLOCK_M * (I // BLOCK_N) if dense else
+                 (triton.cdiv(R, BLOCK_M) + E) * triton.cdiv(I, BLOCK_N))
     _swiglu_gemm_kernel[(max_tiles,)](
         x, w, offs, token_index, gu if write_gu else h, h, h if rstd is None else rstd,
         K, I,
@@ -2068,7 +2100,7 @@ def _swiglu_gemm(x, w, offs, *, token_index=None, write_gu=True, rstd=None, eps=
         gu.stride(0) if write_gu else 0, gu.stride(1) if write_gu else 0,
         h.stride(0), h.stride(1),
         E=E, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, GROUP_M=GROUP_M,
-        WRITE_GU=write_gu, NORM=rstd is not None, GATHER=token_index is not None, EPS=eps,
+        WRITE_GU=write_gu, NORM=rstd is not None, GATHER=token_index is not None, EPS=eps, DENSE_ROWS=R if dense else 0,
         num_warps=num_warps, num_stages=num_stages,
     )
     return gu, h
@@ -2454,14 +2486,17 @@ def _norm_swiglu_fwd(h, norm_w, w_gu, eps, *, write_gu=True):
     offs = torch.full((1,), h.shape[0], device=h.device, dtype=torch.int32)
     rstd = torch.empty(h.shape[0], device=h.device, dtype=torch.float32)
     cfg = dict(BLOCK_M=128, num_stages=4) if h.shape[1] >= 1024 else {}
+    if h.shape[1] == 512 and not write_gu and h.shape[0] % 128 == 0:
+        cfg = dict(BLOCK_M=128, GROUP_M=1, num_stages=4)
     gu, out = _swiglu_gemm(h, wp, offs, write_gu=write_gu, rstd=rstd, eps=eps, **cfg)
     return out, gu, wp, offs, rstd
 
 
 class _NormSwiGLU(torch.autograd.Function):
     """Dense SwiGLU with the RMSNorm gain folded into the gate/up weights.
-    When w_down is supplied, include the down projection so its dgrad can
-    produce both SwiGLU gradients directly, without materializing dout."""
+    With w_down include the down projection and residual, so its dgrad
+    produces both SwiGLU gradients directly and the input gradient can
+    include the residual in the norm backward epilogue."""
     @staticmethod
     def forward(ctx, h, norm_w, w_gu, eps, w_down=None):
         recompute = w_down is not None and h.shape[1] <= 512 and h.is_contiguous()
@@ -2470,7 +2505,7 @@ class _NormSwiGLU(torch.autograd.Function):
         if w_down is not None:
             wd = w_down.to(torch.bfloat16)
             ctx.save_for_backward(h, norm_w, w_gu, wp, gu, offs, rstd, wd.contiguous(), out)
-            return out @ wd.t()
+            return h + out @ wd.t()
         ctx.save_for_backward(h, norm_w, w_gu, wp, gu, offs, rstd)
         return out
 
@@ -2503,15 +2538,21 @@ class _NormSwiGLU(torch.autograd.Function):
 
         # Both paths scale each row of d_gu by rstd, so the input and
         # weight gradients use unnormalized h and the folded weights.
-        if dgu is not None:
-            p = (dgu @ wp[0]).float()
+        if down and dim == 512 and h.is_contiguous():
+            dh = _norm_dgrad(dgu, wp[0], h, rstd, dout, round_p=True)
             dwp = (dgu.t() @ h).float()
         else:
-            p = _swiglu_dgrad(gu, dout, wp, offs, row_scale=rstd).float()
-            dwp = _swiglu_wgrad(gu, dout, h, offs, row_scale=rstd)[0].float()
-        hf = h.float()
-        coef = rstd * rstd * (hf * p).sum(-1) / dim
-        dh = (p - coef[:, None] * hf).to(h.dtype)
+            if dgu is not None:
+                p = (dgu @ wp[0]).float()
+                dwp = (dgu.t() @ h).float()
+            else:
+                p = _swiglu_dgrad(gu, dout, wp, offs, row_scale=rstd).float()
+                dwp = _swiglu_wgrad(gu, dout, h, offs, row_scale=rstd)[0].float()
+            hf = h.float()
+            coef = rstd * rstd * (hf * p).sum(-1) / dim
+            dh = (p - coef[:, None] * hf).to(h.dtype)
+            if down:
+                dh = dh + dout
         grads = (dh, (dwp * w_gu).sum(0), dwp * norm_w, None)
         return (*grads, dwd.float()) if down else grads
 
@@ -2867,7 +2908,7 @@ class Block(nn.Module):
                     and self.mlp.down_proj.weight.shape[1] % 128 == 0):
                 y = _NormSwiGLU.apply(h, norm.weight, self.mlp.gate_up_proj.weight,
                                        norm.eps, self.mlp.down_proj.weight)
-                return h + y, None, None
+                return y, None, None
             out = _NormSwiGLU.apply(h, norm.weight, self.mlp.gate_up_proj.weight, norm.eps)
             return h + self.mlp.down_proj(out), None, None
         mlp_input = self.post_attention_layernorm(h)
