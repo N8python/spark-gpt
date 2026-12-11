@@ -112,9 +112,12 @@ class FP8ExpertsTest(unittest.TestCase):
         saved = train.FP8_MLP
         train.FP8_MLP = True
         try:
+            # Exercise Inductor's launch signature as well as eager Triton.
+            run = torch.compile(experts, dynamic=False) if inter == 128 else experts
+
             def fp8_step():
                 xx = x.clone().requires_grad_(True)
-                out = experts(xx, selected, weights)
+                out = run(xx, selected, weights)
                 g = torch.autograd.grad((out.float() * probe).sum(),
                                         [xx, experts.gate_up_proj, experts.down_proj, weights])
                 return (out,) + g

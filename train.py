@@ -1809,7 +1809,7 @@ def _fp8_moe_project(x, w, offsets, scale, wscale, *, backward):
     bk = 64 if backward else (128 if inner % 128 == 0 else (64 if inner % 64 == 0 else 32))
     _grouped_gemm_kernel[((triton.cdiv(rows, bm) + experts) * (dim // bn),)](
         x, w, offsets, out, inner, dim, *x.stride(), *w.stride(), dim, 1,
-        experts, bm, bn, bk, 8, None, None, None, scale, wscale,
+        experts, bm, bn, bk, 8, None, None, None, scale, wscale, SINGLE=False,
         num_warps=4, num_stages=4 if backward else 3)
     return out
 
@@ -2026,7 +2026,7 @@ def _grouped_gemm_kernel(
     X, W, OFFS, OUT, K: tl.constexpr, N: tl.constexpr,
     stride_xr, stride_xk, stride_we, stride_wn, stride_wk, stride_or, stride_on,
     E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    GROUP_TILES: tl.constexpr, PLAN, TOK, P, SX, SW, SINGLE: tl.constexpr = False,
+    GROUP_TILES: tl.constexpr, PLAN, TOK, P, SX, SW, SINGLE: tl.constexpr,
 ):
     """Project rows with their expert weights, optionally dequantizing
     FP8 operands and accumulating the result directly in token order.
@@ -2123,7 +2123,7 @@ def _routed_sum_gemm(x, w, offs, tokens, top_k, plan, weights=None, sx=None, sw=
     cols = dim // (bn * split)
     _grouped_gemm_kernel[(plan.shape[0] * cols, split)](
         x, w, offs, out, inner, dim, *x.stride(), se, sn, sk, dim, 1, experts, bm, bn, bk, cols,
-        plan, tokens, weights, sx, sw, num_warps=4, num_stages=3)
+        plan, tokens, weights, sx, sw, SINGLE=False, num_warps=4, num_stages=3)
     return out.bfloat16()
 
 
