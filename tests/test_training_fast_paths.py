@@ -149,6 +149,43 @@ class TrainingFastPathsTest(unittest.TestCase):
                 for grad in actual[-2:]:
                     self.assertEqual(grad[counts == 0].count_nonzero().item(), 0)
 
+    def test_expert_schedule_covers_every_tile_once(self):
+        # Non-power-of-two banks, empty experts and a hot expert that
+        # needs several tiles per part. Padding entries must be inert.
+        for bm, parts, group in [(64, 48, 16), (128, 8, 37), (64, 32, 32)]:
+            sizes = [0, 1, 64, 63, 129, 0, 0, 7177, 1026] * 4 + [0]
+            offs = torch.tensor(sizes, device="cuda").cumsum(0, dtype=torch.int32)
+            plan = train._expert_schedule(offs, sum(sizes), bm, parts, group).tolist()
+            expected, start = [], 0
+            for e, count in enumerate(sizes):
+                expected.extend([e, start + j, count - j] for j in range(0, count, bm))
+                start += count
+            self.assertEqual(sorted(row for row in plan if row[2] > 0), expected)
+
+    def test_high_k_scatter_matches_ordered_fp32_reduction(self):
+        torch.manual_seed(130)
+        d, inter, experts, k, n = 128, 96, 37, 16, 8195
+        scores = torch.randn(n, experts, device="cuda")
+        scores[:, (0, 2, -1)] = -torch.inf
+        scores[:, 1] += 5
+        prob, ids = scores.topk(k)
+        ids, perm = ids.flatten().sort(stable=True)
+        tokens = (perm // k).int()
+        p = prob.softmax(1).flatten()[perm].bfloat16()
+        offsets = torch.bincount(ids, minlength=experts).cumsum(0, dtype=torch.int32)
+        inverse = perm.argsort()
+        for transpose in (True, False):
+            shape = (experts, 2 * inter, d) if transpose else (experts, d, inter)
+            w = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+            x = torch.randn(n * k, 2 * inter if transpose else inter,
+                            device="cuda", dtype=torch.bfloat16)
+            y = train._routed_sum_gemm(x, w, offsets, tokens, k, None if transpose else p)
+            rows = train._grouped_gemm(x, w, offsets, transpose_w=transpose).float()
+            if not transpose:
+                rows *= p.float()[:, None]
+            ref = train._sum_topk_rows(rows, inverse, k).bfloat16()
+            self.assertLess(((y.float() - ref).norm() / ref.float().norm()).item(), 0.0001)
+
     def test_router_stats_reference_including_padded_lanes(self):
         torch.manual_seed(991)
         # Ragged batches, uneven top-k, ties, multiple layers and no valid rows.
