@@ -3533,7 +3533,7 @@ def _bmm_epilogue_supported(rows: int, cols: int) -> bool:
     """The Triton path needs tiles that divide the (rows <= cols) NS operands.
     Every product in the iteration is (rows x rows) @ (rows x cols) or the
     (rows x cols) @ (cols x rows) Gram matrix, so this covers all three."""
-    return triton is not None and rows % 32 == 0 and cols % 64 == 0
+    return triton is not None and rows > 0 and cols > 0 and rows % 32 == 0 and cols % 64 == 0
 
 
 def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_out=False,
@@ -3552,6 +3552,8 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_
     block_m = 128 if m % 128 == 0 else (64 if m % 64 == 0 else 32)
     block_n = 256 if n % 256 == 0 else (128 if n % 128 == 0 else (64 if n % 64 == 0 else 32))
     block_k = 64 if k % 64 == 0 else 32
+    if not symmetric and m <= 512 and n % 128 == 0:
+        block_n, block_k = 128, 32
     if symmetric:
         # The first two products of Newton-Schulz are symmetric. Compute
         # one triangle using the same K order, mirror off-diagonal tiles.
@@ -3621,7 +3623,6 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
     squares of every row of the result, gathered inside the last product on the
     Triton path, or None on the cuBLAS path (the caller then computes it).
     """
-    sq = None
     if polar_express:
         if steps != len(_POLAR_EXPRESS_COEFFS):
             raise ValueError(
@@ -3630,20 +3631,51 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
         coeffs = _POLAR_EXPRESS_COEFFS
     else:
         coeffs = ((3.4445, -4.7750, 2.0315),) * steps
+    # Finish all five iterations on a group of matrices before moving
+    # to the next. A pair of 8 MiB bf16 buffers leaves room in the GB10's
+    # L2 for the square products. Keep a single contiguous output for DDP.
+    batch, rows, cols = X.shape
+    use_triton = X.is_cuda and _bmm_epilogue_supported(min(rows, cols), max(rows, cols))
+    work = torch.empty_like(X)
+    tile = batch
+    if use_triton and steps > 0 and batch >= 32 and X.dtype == torch.bfloat16:
+        capacity = (4 * 1024 * 1024) // (rows * cols)
+        tile = max(4, 1 << max(0, capacity.bit_length() - 1))
+    if batch <= tile:
+        return _ns_group(X, work, coeffs, use_triton, update, row_sq, write_out, polar_express)
+
+    squares = []
+    for start in range(0, batch, tile):
+        part = slice(start, start + tile)
+        target = None
+        if update is not None:
+            ptrs, neg_lr, strides = update
+            target = (ptrs[part], neg_lr, strides)
+        result = _ns_group(X[part], work[part], coeffs, True, target, row_sq,
+                           write_out, polar_express)
+        if row_sq and target is None:
+            squares.append(result[1])
+    if update is not None and not write_out:
+        return None
+    out = work if steps % 2 else X
+    return (out, torch.cat(squares)) if squares else out
+
+
+def _ns_group(X, next_X, coeffs, use_triton, update, row_sq, write_out, polar_express):
+    steps = len(coeffs)
+    sq = None
     transpose_needed = X.shape[-2] > X.shape[-1]
     if transpose_needed:
-        X = X.mT
+        X, next_X = X.mT, next_X.mT
     if polar_express:
         X.div_(X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)
     else:
         X.div_(X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    next_X = torch.empty_like(X)
     A = torch.empty(
         X.shape[0], X.shape[1], X.shape[1],
         device=X.device, dtype=X.dtype,
     )
     B = torch.empty_like(A)
-    use_triton = X.is_cuda and _bmm_epilogue_supported(X.shape[1], X.shape[2])
     for i in range(steps):
         a, b, c = coeffs[i]
         if use_triton:

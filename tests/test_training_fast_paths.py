@@ -33,6 +33,38 @@ class TrainingFastPathsTest(unittest.TestCase):
                     train._bmm_epilogue(poly, x, out)
                     torch.testing.assert_close(out, poly @ x, atol=0, rtol=0)
 
+    def test_chunked_muon_rows_and_parameter_pointer_offsets(self):
+        # Long enough to cross the 8 MiB group boundary with a partial tail.
+        torch.manual_seed(72)
+        for rows, cols, steps in [(192, 512, 4), (512, 96, 5)]:
+            with self.subTest(rows=rows, steps=steps):
+                batch = 69
+                raw = torch.randn((batch, rows, cols), device="cuda", dtype=torch.bfloat16)
+                cfg = dict(steps=steps, polar_express=steps == 5)
+                parts = [train._newtonschulz5_batched(x.clone(), row_sq=True, **cfg)
+                         for x in raw.split(8)]
+                expected, norms = (torch.cat(t) for t in zip(*parts))
+                ortho, sq = train._newtonschulz5_batched(raw.clone(), row_sq=True, **cfg)
+                torch.testing.assert_close(ortho, expected, atol=0, rtol=0)
+                torch.testing.assert_close(sq, norms, atol=0, rtol=0)
+
+                params = torch.randn_like(raw, dtype=torch.float32)
+                ref = params.clone().add_(expected.float(), alpha=-0.004)
+                ptrs = (torch.arange(batch, device="cuda", dtype=torch.int64)
+                        * params.stride(0) * params.element_size() + params.data_ptr())
+                for write_out in (True, False):
+                    if not write_out:
+                        params.zero_()
+                        ref = torch.zeros_like(params).add_(expected.float(), alpha=-0.004)
+                    result = train._newtonschulz5_batched(
+                        raw.clone(), update=(ptrs, -0.004, (cols, 1)), write_out=write_out, **cfg)
+                    torch.testing.assert_close(params, ref, atol=0, rtol=0)
+                    if write_out:
+                        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+                        self.assertTrue(result.is_contiguous())
+                    else:
+                        self.assertIsNone(result)
+
     def test_fused_down_projection_against_separate_and_fp32(self):
         torch.manual_seed(121)
         for dim, inter in [(256, 768), (384, 1152), (512, 1536), (768, 2304),
