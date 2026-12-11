@@ -3990,6 +3990,69 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
     }
 
 
+@triton.jit
+def _local_router_kernel(X, VALID, IDS, SUMS, GP, DX, T, E: tl.constexpr, K: tl.constexpr,
+                         B: tl.constexpr, P: tl.constexpr, BK: tl.constexpr, BACKWARD: tl.constexpr):
+    """One partial histogram, probability sum and entropy per row tile.
+    In backward only the probability sum is differentiable. Recompute
+    softmax from logits so we never keep the full fp32 probabilities."""
+    pid = tl.program_id(0)
+    r = pid * B + tl.arange(0, B)
+    j = tl.arange(0, P)
+    idx = r[:, None] * E + j[None, :]
+    mask = (r[:, None] < T) & (j[None, :] < E)
+    valid = tl.load(VALID + r, mask=r < T, other=0).to(tl.int1)
+    x = tl.load(X + idx, mask=mask, other=-float("inf")).to(tl.float32)
+    x = tl.where((r < T)[:, None], x, 0.0)
+    s = tl.exp(x - tl.max(x, 1)[:, None])
+    p = s / tl.sum(s, 1)[:, None]
+    if BACKWARD:
+        g = tl.load(GP + j, mask=j < E, other=0.)
+        dp = p * (g[None, :] - tl.sum(p * g[None, :], 1)[:, None])
+        tl.store(DX + idx, tl.where(valid[:, None], dp, 0.), mask=mask)
+    else:
+        p = tl.where(valid[:, None], p, 0.)
+        psum = tl.sum(p, 0)
+        entropy = -tl.sum(p * tl.log(tl.maximum(p, 1.17549435e-38)))
+        col = tl.arange(0, BK)
+        keep = valid[:, None] & (col[None, :] < K)
+        ids = tl.load(IDS + r[:, None] * K + col[None, :], mask=keep, other=0).to(tl.int32)
+        counts = tl.histogram(tl.reshape(ids, (B * BK,)), P)
+        # Masked loads go to bin zero. Remove precisely those votes,
+        # including the padded columns for non-power-of-two top_k.
+        padding = B * BK - tl.sum(valid.to(tl.int32), 0) * K
+        counts -= tl.where(j == 0, padding, 0)
+        out = SUMS + pid * (E * 2 + 1)
+        tl.store(out + j, counts.to(tl.float32), mask=j < E)
+        tl.store(out + E + j, psum, mask=j < E)
+        tl.store(out + 2 * E, entropy)
+
+
+class _LocalRouterStats(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, ids, valid):
+        T, E = x.shape
+        K = ids.shape[1]
+        P = triton.next_power_of_2(E)
+        BK = triton.next_power_of_2(K)
+        B = min(256, 8192 // P)
+        grid = (triton.cdiv(T, B),)
+        out = torch.empty(grid[0], E * 2 + 1, device=x.device, dtype=torch.float32)
+        _local_router_kernel[grid](x, valid, ids, out, None, None, T, E, K, B, P, BK, False)
+        ctx.save_for_backward(x, valid)
+        ctx.cfg = (grid, T, E, K, B, P, BK)
+        return out.sum(0)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, valid = ctx.saved_tensors
+        grid, T, E, K, B, P, BK = ctx.cfg
+        dx = torch.empty_like(x)
+        _local_router_kernel[grid](x, valid, None, None, grad[E:2 * E].contiguous(), dx,
+                                   T, E, K, B, P, BK, True)
+        return dx, None, None
+
+
 def global_load_balancing_loss(
     router_logits: tuple[torch.Tensor, ...],
     selected_experts: tuple[torch.Tensor, ...],
@@ -4022,13 +4085,22 @@ def global_load_balancing_loss(
     soft_sums = torch.zeros(num_experts, device=valid_mask.device, dtype=torch.float32)
     hard_counts = torch.zeros_like(soft_sums)
     entropy_sum = torch.zeros((), device=valid_mask.device, dtype=torch.float32)
-    valid_rows = torch.zeros((), device=valid_mask.device, dtype=torch.float32)
+    valid_rows = mask.sum() * len(router_logits)
 
     for logits, indices in zip(router_logits, selected_experts):
         if logits.shape[:-1] != valid_mask.shape or logits.shape[-1] != num_experts:
             raise ValueError("router-logit shape does not match the token mask/config")
         if indices.shape != (*valid_mask.shape, top_k):
             raise ValueError("selected-expert shape does not match the token mask/config")
+        if (logits.is_cuda and triton is not None and hasattr(tl, "histogram")
+                and logits.ndim == 2 and logits.numel() and 8 <= num_experts <= 512
+                and 1 <= top_k <= 32 and valid_mask.dtype == torch.bool
+                and logits.is_contiguous() and indices.is_contiguous() and valid_mask.is_contiguous()):
+            values = _LocalRouterStats.apply(logits, indices, valid_mask)
+            hard_counts = hard_counts + values[:num_experts].detach()
+            soft_sums = soft_sums + values[num_experts:2 * num_experts]
+            entropy_sum = entropy_sum + values[-1].detach()
+            continue
         probs = F.softmax(logits, dtype=torch.float32, dim=-1)
         soft_sums = soft_sums + (probs * mask.unsqueeze(-1)).sum(dim=0)
         count_weights = mask.unsqueeze(-1).expand(-1, top_k).reshape(-1)
@@ -4042,7 +4114,6 @@ def global_load_balancing_loss(
                 * detached_probs.clamp_min(torch.finfo(detached_probs.dtype).tiny).log()
                 * mask.unsqueeze(-1)
             ).sum()
-        valid_rows = valid_rows + mask.sum()
 
     distributed = dist.is_available() and dist.is_initialized()
     world_size = dist.get_world_size() if distributed else 1

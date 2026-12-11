@@ -116,6 +116,38 @@ class TrainingFastPathsTest(unittest.TestCase):
                 for grad in actual[-2:]:
                     self.assertEqual(grad[counts == 0].count_nonzero().item(), 0)
 
+    def test_router_stats_reference_including_padded_lanes(self):
+        torch.manual_seed(991)
+        # Ragged batches, uneven top-k, ties, multiple layers and no valid rows.
+        for e, k in [(8, 1), (17, 3), (32, 4), (64, 8), (96, 7), (512, 16)]:
+            n = 537
+            xs = tuple(torch.randn(n, e, device="cuda", dtype=torch.bfloat16).requires_grad_()
+                       for _ in range(2))
+            chosen = tuple(x.detach().topk(k, -1).indices for x in xs)
+            for valid in (torch.rand(n, device="cuda") > 0.23,
+                          torch.zeros(n, device="cuda", dtype=torch.bool)):
+                with self.subTest(experts=e, top_k=k, rows=valid.count_nonzero().item()):
+                    for x, ids in zip(xs, chosen):
+                        local = train._LocalRouterStats.apply(x, ids, valid)
+                        counts = torch.bincount(ids[valid].flatten(), minlength=e)
+                        torch.testing.assert_close(local[:e], counts.float(), atol=0, rtol=0)
+
+                    def measure(mask):
+                        loss, stats = train.global_load_balancing_loss(
+                            xs, chosen, mask, num_experts=e, top_k=k)
+                        return loss, stats, torch.autograd.grad(loss, xs)
+
+                    # The float mask takes the unfused PyTorch path.
+                    loss, stats, grads = measure(valid)
+                    ref, ref_stats, ref_grads = measure(valid.float())
+                    torch.testing.assert_close(loss, ref)
+                    for key, value in stats.items():
+                        torch.testing.assert_close(value, ref_stats[key])
+                    for g, g0 in zip(grads, ref_grads):
+                        self.assertEqual(g[~valid].count_nonzero().item(), 0)
+                        delta = (g.float() - g0.float()).norm()
+                        self.assertLessEqual(delta.item(), 0.002 * g0.float().norm().item())
+
     def test_validation_skips_backward_stores_without_changing_logits(self):
         torch.manual_seed(347)
         config = train.ModelConfig(num_hidden_layers=1)
