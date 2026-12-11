@@ -72,6 +72,50 @@ class TrainingFastPathsTest(unittest.TestCase):
                     self.assertLess(delta.item(), 0.004, label)
                     self.assertLess(new_err.item(), old_err.item() + 0.0002, label)
 
+    def test_routed_experts_with_skew_and_empty_experts(self):
+        torch.manual_seed(27)
+        # Adjacent empty experts, entirely unused first/last experts, one hot
+        # expert, non-power-of-two counts and partial tiles on both axes.
+        for dim, inter, experts, k in [(256, 192, 17, 8), (384, 128, 9, 4), (128, 64, 7, 2)]:
+            with self.subTest(dim=dim, inter=inter, experts=experts):
+                n = 1031
+                cfg = train.ModelConfig(hidden_size=dim, num_experts=experts,
+                                        num_experts_per_tok=k, moe_intermediate_size=inter)
+                layer = train.Experts(cfg).cuda()
+                with torch.no_grad():
+                    layer.gate_up_proj.normal_(std=dim ** -0.5)
+                    layer.down_proj.normal_(std=inter ** -0.5)
+                scores = torch.randn(n, experts, device="cuda")
+                scores[:, (0, 2, 3, -1)] = -torch.inf
+                scores[:, 1] += 12
+                values, ids = scores.topk(k)
+                weights = values.softmax(1).bfloat16().requires_grad_()
+                x = torch.randn(n, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+                probe = torch.randn(dim, n, device="cuda", dtype=x.dtype).t()
+                params = (x, weights, layer.gate_up_proj, layer.down_proj)
+                y = layer(x, ids, weights)
+                actual = torch.autograd.grad(y, params, probe)
+                with torch.no_grad():
+                    torch.testing.assert_close(layer(x, ids, weights), y, atol=0, rtol=0)
+
+                # Materialize the original sorted buffers as a bf16 reference.
+                chosen, perm = ids.flatten().sort()
+                token = perm // k
+                inverse = perm.argsort()
+                counts = torch.bincount(chosen, minlength=experts)
+                offsets = counts.cumsum(0, dtype=torch.int32)
+                rows = train._GatherTopK.apply(x, token, inverse, k)
+                h = train._FusedSwiGLU.apply(rows, layer.gate_up_proj.bfloat16(), offsets)
+                out = train._GroupedLinear.apply(h, layer.down_proj.bfloat16(), offsets)
+                y0 = train._CombineTopK.apply(out, weights.flatten()[perm], inverse, token, k)
+                old = torch.autograd.grad(y0, params, probe)
+                torch.testing.assert_close(y, y0, atol=0, rtol=0)
+                torch.testing.assert_close(actual[-1], old[-1], atol=0, rtol=0)
+                for a, b in zip(actual, old):
+                    self.assertLess(((a.float() - b.float()).norm() / b.float().norm()).item(), 0.005)
+                for grad in actual[-2:]:
+                    self.assertEqual(grad[counts == 0].count_nonzero().item(), 0)
+
     def test_validation_skips_backward_stores_without_changing_logits(self):
         torch.manual_seed(347)
         config = train.ModelConfig(num_hidden_layers=1)

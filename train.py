@@ -1593,37 +1593,33 @@ def _use_fp8_moe(experts, x: torch.Tensor) -> bool:
 
 
 @triton.jit
+def _expert_range(OFFS, slot, E: tl.constexpr, BM: tl.constexpr):
+    """Reserve floor(end/BM) - floor(start/BM) + 1 slots per expert.
+    These cover ceil((end - start)/BM) tiles and fit in the existing
+    ceil(R/BM) + E grid. Search all boundaries in parallel."""
+    if E == 1:
+        return 0, 0, tl.load(OFFS), slot
+    else:
+        idx = tl.arange(0, triton.next_power_of_2(E))
+        ends = tl.load(OFFS + idx, mask=idx < E, other=0)
+        passed = (idx < E) & ((ends // BM + idx + 1) <= slot)
+        expert = tl.sum(passed.to(tl.int32), 0)
+        start = tl.load(OFFS + expert - 1, mask=expert > 0, other=0)
+        end = tl.load(OFFS + expert, mask=expert < E, other=0)
+        return expert, start, end, slot - (start // BM + expert)
+
+
+@triton.jit
 def _expert_tile(OFFS, pid, N, E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                  GROUP_M: tl.constexpr):
-    """Map a program id onto (expert, m tile, n tile) of a grouped GEMM whose rows
-    are sorted by expert (OFFS = inclusive row-count prefix sums). The grid is
-    sized for the worst case, so trailing programs find no tile."""
     num_n = tl.cdiv(N, BLOCK_N)
-    tile = pid
-    row_start = 0
-    expert = 0
-    found = False
-    m_tile = 0
-    n_tile = 0
-    rows_e = 0
-    for e in range(E):  # runtime loop: tl.static_range blows up torch.compile at E >= 16
-        end = tl.load(OFFS + e)
-        n_rows = end - row_start
-        n_m = tl.cdiv(n_rows, BLOCK_M)
-        n_tiles = n_m * num_n
-        if (not found) and (tile < n_tiles):
-            found = True
-            expert = e
-            rows_e = n_rows
-            group_size = GROUP_M * num_n
-            first_m = (tile // group_size) * GROUP_M
-            gsz = tl.minimum(n_m - first_m, GROUP_M)
-            m_tile = first_m + (tile % group_size) % gsz
-            n_tile = (tile % group_size) // gsz
-        if not found:
-            tile = tile - n_tiles
-            row_start = end
-    return found, expert, row_start, rows_e, m_tile, n_tile
+    expert, start, end, slot = _expert_range(OFFS, pid // num_n, E, BLOCK_M)
+    rows = end - start
+    n_m = tl.cdiv(rows, BLOCK_M)
+    first_m = slot // GROUP_M * GROUP_M
+    gsz = tl.maximum(1, tl.minimum(n_m - first_m, GROUP_M))
+    local = (slot % GROUP_M) * num_n + pid % num_n
+    return (slot < n_m) & (expert < E), expert, start, rows, first_m + local % gsz, local // gsz
 
 
 @triton.jit
@@ -1810,23 +1806,9 @@ def _fp8_moe_wgrad_kernel(A, B, OFFS, ORDER, OUT, SA, SB, MA, NB,
 def _expert_chunk(OFFS, cid, CH: tl.constexpr, E: tl.constexpr):
     """Map a chunk id onto (expert, row range) with every expert's rows cut into
     CH-row chunks (the grid is sized for cdiv(R, CH) + E chunks)."""
-    row_start = 0
-    found = False
-    expert = 0
-    rs = 0
-    re = 0
-    for e in range(E):  # runtime loop: tl.static_range blows up torch.compile at E >= 16
-        end = tl.load(OFFS + e)
-        n = tl.cdiv(end - row_start, CH)
-        if (not found) and (cid < n):
-            found = True
-            expert = e
-            rs = row_start + cid * CH
-            re = tl.minimum(rs + CH, end)
-        if not found:
-            cid = cid - n
-            row_start = end
-    return found, expert, rs, re
+    expert, start, end, slot = _expert_range(OFFS, cid, E, CH)
+    rs = start + slot * CH
+    return (expert < E) & (rs < end), expert, rs, tl.minimum(rs + CH, end)
 
 
 @triton.jit
@@ -1953,51 +1935,22 @@ def _use_fused_swiglu(x: torch.Tensor) -> bool:
 
 @triton.jit
 def _swiglu_gemm_kernel(
-    X, W, OFFS, GU, H, RSTD,
+    X, W, OFFS, TOK, GU, H, RSTD,
     K, I,
     stride_xr, stride_xk,
     stride_we, stride_wn, stride_wk,
     stride_gur, stride_gun,
     stride_hr, stride_hn,
     E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr, WRITE_GU: tl.constexpr, NORM: tl.constexpr, EPS: tl.constexpr,
+    GROUP_M: tl.constexpr, WRITE_GU: tl.constexpr, NORM: tl.constexpr,
+    GATHER: tl.constexpr, EPS: tl.constexpr,
 ):
     """gate_up = x @ W_e^T per group, SwiGLU in the epilogue. With NORM, x is the
     raw input of an RMSNorm whose weight is folded into W: the row sum of squares
     accumulates from the x tiles the MMA reads and gate_up is scaled by rstd
     before rounding (rstd stored to RSTD by the n_tile == 0 programs)."""
-    pid = tl.program_id(0)
-    num_n = tl.cdiv(I, BLOCK_N)
-    # ---- locate this program's (expert, m tile, n tile) ----------------
-    # tiles are laid out expert by expert; each expert has cdiv(rows_e, BLOCK_M)
-    # m tiles.  The grid is sized for the worst case, so trailing programs
-    # may find no tile and exit.
-    tile = pid
-    row_start = 0
-    expert = 0
-    found = False
-    m_tile = 0
-    n_tile = 0
-    rows_e = 0
-    for e in range(E):  # runtime loop: see _grouped_gemm_kernel
-        end = tl.load(OFFS + e)
-        n_rows = end - row_start
-        n_m = tl.cdiv(n_rows, BLOCK_M)
-        n_tiles = n_m * num_n
-        if (not found) and (tile < n_tiles):
-            found = True
-            expert = e
-            rows_e = n_rows
-            # grouped ordering within the expert for L2 reuse of X rows
-            group_size = GROUP_M * num_n
-            group_id = tile // group_size
-            first_m = group_id * GROUP_M
-            gsz = tl.minimum(n_m - first_m, GROUP_M)
-            m_tile = first_m + (tile % group_size) % gsz
-            n_tile = (tile % group_size) // gsz
-        if not found:
-            tile = tile - n_tiles
-            row_start = end
+    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
+        OFFS, tl.program_id(0), I, E, BLOCK_M, BLOCK_N, GROUP_M)
     if not found:
         return
     # ---- main loop -------------------------------------------------------
@@ -2005,7 +1958,10 @@ def _swiglu_gemm_kernel(
     rn = n_tile * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
     row_mask = rm < rows_e
-    x_ptrs = X + (row_start + rm)[:, None] * stride_xr + rk[None, :] * stride_xk
+    x_rows = row_start + rm
+    if GATHER:
+        x_rows = tl.load(TOK + x_rows, mask=row_mask, other=0).to(tl.int32)
+    x_ptrs = X + x_rows[:, None] * stride_xr + rk[None, :] * stride_xk
     wg_ptrs = W + expert * stride_we + rn[None, :] * stride_wn + rk[:, None] * stride_wk
     wu_ptrs = W + expert * stride_we + (rn + I)[None, :] * stride_wn + rk[:, None] * stride_wk
     acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -2045,26 +2001,28 @@ def _swiglu_gemm_kernel(
     tl.store(H + rows[:, None] * stride_hr + rn[None, :] * stride_hn, h.to(tl.bfloat16), mask=out_mask)
 
 
-def _swiglu_gemm(x, w, offs, *, write_gu=True, rstd=None, eps=0.0, BLOCK_M=64, BLOCK_N=64,
+def _swiglu_gemm(x, w, offs, *, token_index=None, write_gu=True, rstd=None, eps=0.0, BLOCK_M=64, BLOCK_N=64,
                  BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3):
     """x (R, K) bf16 sorted by group, w (E, 2I, K) bf16, offs (E,) int32 -> (gu, h).
     With rstd (R,) fp32, x is RMSNorm'd on the fly (weight folded into w) and the
-    kernel fills rstd."""
-    R, K = x.shape
+    kernel fills rstd. With token_index, gather the input tile directly
+    from the token-major tensor instead of materializing its repeated rows."""
+    K = x.shape[1]
+    R = x.shape[0] if token_index is None else token_index.numel()
     E, twoI, _ = w.shape
     I = twoI // 2
     gu = torch.empty(R, twoI, device=x.device, dtype=x.dtype) if write_gu else None
     h = torch.empty(R, I, device=x.device, dtype=x.dtype)
     max_tiles = (triton.cdiv(R, BLOCK_M) + E) * triton.cdiv(I, BLOCK_N)
     _swiglu_gemm_kernel[(max_tiles,)](
-        x, w, offs, gu if write_gu else h, h, h if rstd is None else rstd,
+        x, w, offs, token_index, gu if write_gu else h, h, h if rstd is None else rstd,
         K, I,
         x.stride(0), x.stride(1),
         w.stride(0), w.stride(1), w.stride(2),
         gu.stride(0) if write_gu else 0, gu.stride(1) if write_gu else 0,
         h.stride(0), h.stride(1),
         E=E, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, GROUP_M=GROUP_M,
-        WRITE_GU=write_gu, NORM=rstd is not None, EPS=eps,
+        WRITE_GU=write_gu, NORM=rstd is not None, GATHER=token_index is not None, EPS=eps,
         num_warps=num_warps, num_stages=num_stages,
     )
     return gu, h
@@ -2080,35 +2038,8 @@ def _grouped_gemm_kernel(
     GROUP_M: tl.constexpr,
 ):
     """OUT[r] = X[r] @ B_e^T for rows r of group e, B_e[n, k] = W[e, n, k] (any strides)."""
-    pid = tl.program_id(0)
-    num_n = tl.cdiv(N, BLOCK_N)
-    tile = pid
-    row_start = 0
-    expert = 0
-    found = False
-    m_tile = 0
-    n_tile = 0
-    rows_e = 0
-    # runtime loop, not tl.static_range: torch.compile's analysis of the unrolled
-    # search grows steeply with E (16 experts: ~14 min of prewarm; 36 never finished)
-    for e in range(E):
-        end = tl.load(OFFS + e)
-        n_rows = end - row_start
-        n_m = tl.cdiv(n_rows, BLOCK_M)
-        n_tiles = n_m * num_n
-        if (not found) and (tile < n_tiles):
-            found = True
-            expert = e
-            rows_e = n_rows
-            group_size = GROUP_M * num_n
-            group_id = tile // group_size
-            first_m = group_id * GROUP_M
-            gsz = tl.minimum(n_m - first_m, GROUP_M)
-            m_tile = first_m + (tile % group_size) % gsz
-            n_tile = (tile % group_size) // gsz
-        if not found:
-            tile = tile - n_tiles
-            row_start = end
+    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
+        OFFS, tl.program_id(0), N, E, BLOCK_M, BLOCK_N, GROUP_M)
     if not found:
         return
     rm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -2244,33 +2175,8 @@ def _swiglu_dgrad_kernel(
 ):
     """OUT[r, n] = sum_k d_gu[r, k] * W[e, k, n], d_gu computed from GU/DH tiles
     (with SCALE_ROWS, from DH[r] * RS[r]: d_gu is linear in dh)."""
-    pid = tl.program_id(0)
-    num_n = tl.cdiv(N, BLOCK_N)
-    tile = pid
-    row_start = 0
-    expert = 0
-    found = False
-    m_tile = 0
-    n_tile = 0
-    rows_e = 0
-    for e in range(E):  # runtime loop: see _grouped_gemm_kernel
-        end = tl.load(OFFS + e)
-        n_rows = end - row_start
-        n_m = tl.cdiv(n_rows, BLOCK_M)
-        n_tiles = n_m * num_n
-        if (not found) and (tile < n_tiles):
-            found = True
-            expert = e
-            rows_e = n_rows
-            group_size = GROUP_M * num_n
-            group_id = tile // group_size
-            first_m = group_id * GROUP_M
-            gsz = tl.minimum(n_m - first_m, GROUP_M)
-            m_tile = first_m + (tile % group_size) % gsz
-            n_tile = (tile % group_size) // gsz
-        if not found:
-            tile = tile - n_tiles
-            row_start = end
+    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
+        OFFS, tl.program_id(0), N, E, BLOCK_M, BLOCK_N, GROUP_M)
     if not found:
         return
     rm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -2312,16 +2218,18 @@ def _swiglu_dgrad_kernel(
 
 @triton.jit
 def _swiglu_wgrad_kernel(
-    GU, DH, X, OFFS, OUT, RS, I, K,
+    GU, DH, X, TOK, OFFS, ORDER, OUT, RS, I, K,
     stride_gur, stride_dhr, stride_xr, stride_oe, stride_on, stride_ok,
     E: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    SCALE_ROWS: tl.constexpr,
+    GATHER: tl.constexpr, SCALE_ROWS: tl.constexpr,
 ):
     """OUT[e, n, k] and OUT[e, I + n, k] = sum_r d_gate[r, n] x[r, k], d_up[r, n] x[r, k]."""
     pid = tl.program_id(0)
     num_n = tl.cdiv(I, BLOCK_N)
     num_k = tl.cdiv(K, BLOCK_K)
     expert = pid // (num_n * num_k)
+    if GATHER:
+        expert = tl.load(ORDER + expert)
     rem = pid % (num_n * num_k)
     n_tile = rem // num_k
     k_tile = rem % num_k
@@ -2347,7 +2255,10 @@ def _swiglu_wgrad_kernel(
         if SCALE_ROWS:
             dh = dh * tl.load(RS + rows, mask=r_mask, other=0.0)[:, None]
         d_gate, d_up = _swiglu_tiles(g, u, dh)
-        x = tl.load(X + rows[:, None] * stride_xr + rk[None, :],
+        x_rows = rows
+        if GATHER:
+            x_rows = tl.load(TOK + rows, mask=r_mask, other=0).to(tl.int32)
+        x = tl.load(X + x_rows[:, None] * stride_xr + rk[None, :],
                     mask=r_mask[:, None] & k_mask[None, :], other=0.0)
         acc_g = tl.dot(tl.trans(d_gate), x, acc_g)
         acc_u = tl.dot(tl.trans(d_up), x, acc_u)
@@ -2375,8 +2286,8 @@ def _swiglu_dgrad(gu, dh, w, offs, *, row_scale=None, BLOCK_M=128, BLOCK_N=128, 
     return out
 
 
-def _swiglu_wgrad(gu, dh, x, offs, *, row_scale=None, BLOCK_R=64, BLOCK_N=64, BLOCK_K=256,
-                  num_warps=8, num_stages=2):
+def _swiglu_wgrad(gu, dh, x, offs, *, token_index=None, order=None, row_scale=None,
+                  BLOCK_R=64, BLOCK_N=64, BLOCK_K=256, num_warps=8, num_stages=2):
     # K=256 tiles halve the derivative recompute along K: 1.07x dense /
     # 1.06x MoE over (32, 64, 128) on GB10, bit-identical output.
     R, twoI = gu.shape
@@ -2385,14 +2296,13 @@ def _swiglu_wgrad(gu, dh, x, offs, *, row_scale=None, BLOCK_R=64, BLOCK_N=64, BL
     E = offs.numel()
     out = torch.empty(E, twoI, K, device=gu.device, dtype=gu.dtype)
     grid = (E * triton.cdiv(I, BLOCK_N) * triton.cdiv(K, BLOCK_K),)
-    _swiglu_wgrad_kernel[grid](gu, dh, x, offs, out, gu if row_scale is None else row_scale, I, K,
-                               gu.stride(0), dh.stride(0), x.stride(0),
-                               out.stride(0), out.stride(1), out.stride(2),
-                               E=E, BLOCK_R=BLOCK_R, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-                               SCALE_ROWS=row_scale is not None,
-                               num_warps=num_warps, num_stages=num_stages)
+    _swiglu_wgrad_kernel[grid](
+        gu, dh, x, token_index, offs, order, out, gu if row_scale is None else row_scale, I, K,
+        gu.stride(0), dh.stride(0), x.stride(0), *out.stride(),
+        E=E, BLOCK_R=BLOCK_R, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+        GATHER=token_index is not None, SCALE_ROWS=row_scale is not None,
+        num_warps=num_warps, num_stages=num_stages)
     return out
-
 
 
 class _FusedSwiGLU(torch.autograd.Function):
@@ -2670,6 +2580,103 @@ class _CombineTopK(torch.autograd.Function):
         return grad_rows, grad_weights, None, None, None
 
 
+@triton.jit
+def _routed_dgrad_kernel(DY, W, H, OFFS, TOK, P, DH, DP,
+                         E: tl.constexpr, D: tl.constexpr, I: tl.constexpr,
+                         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    """Form the unweighted hidden derivative first. For a routed row
+    y = p * (h @ W.T), dp = dot(dy, h @ W.T) = dot(dy @ W, h).
+    Reduce across features in fp32 before applying p to dh and rounding.
+    No saved expert outputs or (tokens * top_k, D) gradient are needed."""
+    found, expert, start, count, m, n = _expert_tile(OFFS, tl.program_id(0), I, E, BM, BN, 8)
+    if not found:
+        return
+    rid = m * BM + tl.arange(0, BM)
+    row = rid + start
+    col = n * BN + tl.arange(0, BN)
+    mask = rid < count
+    token = tl.load(TOK + row, mask=mask, other=0).to(tl.int32)
+    k = tl.arange(0, BK)
+    a = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, D, BK):
+        dy = tl.load(DY + token[:, None] * D + (k + k0)[None, :], mask=mask[:, None], other=0.0)
+        w = tl.load(W + expert * D * I + (k + k0)[:, None] * I + col[None, :])
+        a = tl.dot(dy.to(tl.bfloat16), w, a)
+    h = tl.load(H + row[:, None] * I + col[None, :], mask=mask[:, None], other=0.0)
+    p = tl.load(P + row, mask=mask, other=0.0)
+    dp = tl.sum(a * h.to(tl.float32), 1)
+    tl.store(DP + row * (I // BN) + n, dp, mask=mask)
+    tl.store(DH + row[:, None] * I + col[None, :], a * p[:, None], mask=mask[:, None])
+
+
+@triton.jit
+def _routed_wgrad_kernel(DY, H, OFFS, TOK, P, ORDER, DW,
+                         D: tl.constexpr, I: tl.constexpr, BM: tl.constexpr,
+                         BN: tl.constexpr, BK: tl.constexpr):
+    """dW[e] = (p * dy[token]).T @ h for the expert's assigned rows.
+    Gather and scale within the reduction, rounding at the same point
+    as the materialized bf16 product."""
+    pid = tl.program_id(0)
+    e = pid // ((D // BM) * (I // BN))
+    e = tl.load(ORDER + e)
+    m = (pid // (I // BN)) % (D // BM) * BM + tl.arange(0, BM)
+    n = pid % (I // BN) * BN + tl.arange(0, BN)
+    k = tl.arange(0, BK)
+    start = tl.load(OFFS + e - 1, mask=e > 0, other=0)
+    end = tl.load(OFFS + e)
+    a = tl.zeros((BM, BN), dtype=tl.float32)
+    for i in range(start, end, BK):
+        row = i + k
+        mask = row < end
+        token = tl.load(TOK + row, mask=mask, other=0).to(tl.int32)
+        p = tl.load(P + row, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DY + token[:, None] * D + m[None, :], mask=mask[:, None], other=0.0)
+        h = tl.load(H + row[:, None] * I + n[None, :], mask=mask[:, None], other=0.0)
+        g = (p[:, None] * dy.to(tl.float32)).to(tl.bfloat16)
+        a = tl.dot(tl.trans(g), h, a)
+    tl.store(DW + e * D * I + m[:, None] * I + n[None, :], a)
+
+
+class _RoutedExperts(torch.autograd.Function):
+    """Keep the inputs and upstream gradients in token order. Only the
+    intermediate states and temporary GEMM outputs expand to top_k rows."""
+
+    @staticmethod
+    def forward(ctx, x, gate_up, down, offsets, weights, inverse, tokens, top_k, counts,
+                save_activations):
+        gu, h = _swiglu_gemm(x, gate_up, offsets, token_index=tokens, write_gu=save_activations)
+        y = _grouped_gemm(h, down, offsets)
+        if save_activations:
+            ctx.save_for_backward(x, gate_up, down, gu, h, offsets, weights, inverse, tokens, counts)
+            ctx.top_k = top_k
+        return _sum_topk_rows(y * weights.unsqueeze(-1), inverse, top_k).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, gate_up, down, gu, h, offsets, weights, inverse, tokens, counts = ctx.saved_tensors
+        dy = dy.contiguous()
+        E, D, I = down.shape
+        R = h.shape[0]
+        # Run the longest reductions first to avoid a long tail with a hot expert.
+        order = torch.argsort(counts, descending=True).to(torch.int32)
+        bm, bn, bk = 64, (128 if I % 128 == 0 else 64), 64
+        dh = torch.empty_like(h)
+        dp = torch.empty((R, I // bn), device=h.device, dtype=torch.float32)
+        _routed_dgrad_kernel[((triton.cdiv(R, bm) + E) * (I // bn),)](
+            dy, down, h, offsets, tokens, weights, dh, dp, E, D, I, bm, bn, bk,
+            num_warps=4, num_stages=3)
+        ddown = torch.empty_like(down)
+        bm = 256 if I % 128 and D % 256 == 0 else (128 if D % 128 == 0 else 64)
+        bn, bk = (128, 64) if I % 128 == 0 else (64, 32)
+        _routed_wgrad_kernel[(E * (D // bm) * (I // bn),)](
+            dy, h, offsets, tokens, weights, order, ddown, D, I, bm, bn, bk,
+            num_warps=4, num_stages=3)
+        dx = _swiglu_dgrad(gu, dh, gate_up, offsets)
+        dgate_up = _swiglu_wgrad(gu, dh, x, offsets, token_index=tokens, order=order)
+        return (_sum_topk_rows(dx, inverse, ctx.top_k), dgate_up, ddown, None,
+                dp.sum(1).to(weights.dtype), None, None, None, None, None)
+
+
 class Experts(nn.Module):
     """Packed Qwen3-MoE experts in the stock HF checkpoint layout."""
 
@@ -2728,6 +2735,15 @@ class Experts(nn.Module):
                 expert_output, sorted_weights, inverse_permutation,
                 sorted_token_indices, top_k,
             ).to(dtype=hidden_states.dtype)
+        if (_use_fused_swiglu(hidden_states) and top_k >= 2
+                and self.hidden_dim % 64 == 0 and self.intermediate_dim % 64 == 0
+                and sorted_weights.dtype == hidden_states.dtype):
+            return _RoutedExperts.apply(
+                hidden_states.contiguous(), self.gate_up_proj.to(hidden_states.dtype),
+                self.down_proj.to(hidden_states.dtype).contiguous(), offsets, sorted_weights,
+                inverse_permutation, sorted_token_indices, top_k, tokens_per_expert,
+                torch.is_grad_enabled(),
+            )
         sorted_hidden = _GatherTopK.apply(
             hidden_states, sorted_token_indices, inverse_permutation, top_k
         )
