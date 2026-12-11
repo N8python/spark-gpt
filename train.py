@@ -1654,49 +1654,6 @@ def _use_fp8_moe(experts, x: torch.Tensor) -> bool:
 
 
 @triton.jit
-def _expert_schedule_kernel(OFFS, META, E: tl.constexpr, BM: tl.constexpr,
-                            PARTS: tl.constexpr, GROUP: tl.constexpr):
-    """Build a device-side list of (expert, first row, rows remaining).
-    A stable sort keeps each expert's rows in token order. Visit the same
-    fraction of several experts in turn to reuse token rows in L2. The
-    physical rows stay expert-major for the weight gradients.
-    """
-    e = tl.program_id(0)
-    part = tl.program_id(1)
-    idx = tl.arange(0, triton.next_power_of_2(E))
-    end = tl.load(OFFS + idx, mask=idx < E, other=0)
-    begin = tl.load(OFFS + idx - 1, mask=(idx > 0) & (idx < E), other=0)
-    tiles = tl.cdiv(end - begin, BM)
-    a = tiles * part // PARTS
-    b = tiles * (part + 1) // PARTS
-    first = e // GROUP * GROUP
-    # Prefix over (expert group, part, expert within group). Count all
-    # tiles of previous groups, through this part for earlier experts in
-    # our group, and through just the previous part for the rest.
-    through = tl.where(idx < e, b, a)
-    pos = tl.sum(tl.where(idx < first, tiles, tl.where(idx < first + GROUP, through, 0)), 0)
-    start = tl.load(OFFS + e - 1, mask=e > 0, other=0)
-    count = tl.load(OFFS + e) - start
-    m = tl.cdiv(count, BM)
-    lo = m * part // PARTS
-    hi = m * (part + 1) // PARTS
-    for j in range(lo, hi):
-        base = (pos + j - lo) * 3
-        tl.store(META + base, e)
-        tl.store(META + base + 1, start + j * BM)
-        tl.store(META + base + 2, count - j * BM)
-
-
-def _expert_schedule(offs, rows, bm, parts, group):
-    # At most one partially filled tile per expert. Unused entries have
-    # zero remaining rows, so the launch grid needs no CPU synchronization.
-    plan = torch.zeros((triton.cdiv(rows, bm) + offs.numel(), 3),
-                       device=offs.device, dtype=torch.int32)
-    _expert_schedule_kernel[(offs.numel(), parts)](offs, plan, offs.numel(), bm, parts, group, num_warps=1)
-    return plan
-
-
-@triton.jit
 def _scheduled_tile(META, pid, N: tl.constexpr, BN: tl.constexpr):
     base = pid // (N // BN) * 3
     e = tl.load(META + base)
@@ -1720,6 +1677,62 @@ def _expert_range(OFFS, slot, E: tl.constexpr, BM: tl.constexpr):
         start = tl.load(OFFS + expert - 1, mask=expert > 0, other=0)
         end = tl.load(OFFS + expert, mask=expert < E, other=0)
         return expert, start, end, slot - (start // BM + expert)
+
+
+@triton.jit
+def _token_keys(OFFS, TOK, PLAN, KEYS, E: tl.constexpr, BM: tl.constexpr,
+                GROUP: tl.constexpr, STRIPES: tl.constexpr):
+    # Sort one descriptor per populated row tile.
+    # The router's stable sort preserves token order within an expert.
+    pid = tl.program_id(0)
+    expert, start, end, rel = _expert_range(OFFS, pid, E, BM)
+    row = start + rel * BM
+    count = tl.maximum(0, end - row)
+    mid = row + tl.minimum(BM, count) // 2
+    token = tl.load(TOK + mid, mask=count > 0, other=0).to(tl.int32)
+    # Gather inputs for a small bank at a time to keep its weights
+    # hot. For scatter, keep updates of the same output rows together.
+    key = (expert // GROUP * STRIPES + token // 384) * E + expert
+    tl.store(KEYS + pid, tl.where(count > 0, key, 0x7fffffff))
+    tl.store(PLAN + 3 * pid, expert)
+    tl.store(PLAN + 3 * pid + 1, row)
+    tl.store(PLAN + 3 * pid + 2, count)
+
+
+def _expert_schedule(offs, tokens, bm, group=16):
+    """Visit expert tiles in token order for high fanout. Include at most
+    one padding entry per expert to keep the grid independent of routing.
+    """
+    slots = triton.cdiv(tokens.numel(), bm) + offs.numel()
+    keys = torch.empty(slots, device=offs.device, dtype=torch.int32)
+    plan = torch.empty((slots, 3), device=offs.device, dtype=torch.int32)
+    _token_keys[(slots,)](offs, tokens, plan, keys, offs.numel(), bm, group,
+                           triton.cdiv(tokens.numel(), 384), num_warps=1)
+    return plan[torch.argsort(keys)]
+
+
+def _schedule_experts(down, top_k, rows):
+    experts, dim, inter = down.shape
+    return (top_k >= 8 and 32 <= experts <= 256 and dim <= 512 and dim % 128 == 0
+            and inter <= 256 and rows >= 8192)
+
+
+# A scatter pass can keep about 12 MiB of weights live on GB10. Split
+# larger projections into two independent halves along the output axis.
+_SCATTER_BANK_BYTES = 12 * 1024**2
+
+
+def _can_scatter(w):
+    return w.numel() * w.element_size() <= 2 * _SCATTER_BANK_BYTES
+
+
+def _scatter_plan(offs, tokens, down):
+    # Use the ordered reduction for deterministic algorithms. With large
+    # weight banks, visiting all experts for each token range costs more
+    # in cache misses than materializing the intermediate rows.
+    if _can_scatter(down) and not torch.are_deterministic_algorithms_enabled():
+        return _expert_schedule(offs, tokens, 64, offs.numel())
+    return None
 
 
 @triton.jit
@@ -1749,10 +1762,13 @@ def _fp8_moe_quant_kernel(X, X8, SC, AMAX, N,
 @triton.jit
 def _fp8_moe_swiglu_fwd_kernel(X8, TOK, W8, OFFS, SC, WS, GU8, H8, AMAX, K, I,
                                E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                               BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr):
+                               BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr, PLAN):
     """Per expert e: gu = x8 @ W8[e]^T (fp8 MMA); SwiGLU epilogue; gu, h stored e4m3."""
-    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
-        OFFS, tl.program_id(0), I, E, BLOCK_M, BLOCK_N, GROUP_M)
+    if PLAN is not None:
+        found, expert, row_start, rows_e, m_tile, n_tile = _scheduled_tile(PLAN, tl.program_id(0), I, BLOCK_N)
+    else:
+        found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
+            OFFS, tl.program_id(0), I, E, BLOCK_M, BLOCK_N, GROUP_M)
     if not found:
         return
     lm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -1788,40 +1804,18 @@ def _fp8_moe_swiglu_fwd_kernel(X8, TOK, W8, OFFS, SC, WS, GU8, H8, AMAX, K, I,
 
 
 @triton.jit
-def _fp8_moe_down_fwd_kernel(H8, WD8, OFFS, SC, WSD, OUT, N, K,
-                             E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                             BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr):
-    """Per expert e: out = h8 @ Wd8[e]^T (fp8 MMA), bf16 rows in expert order."""
-    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
-        OFFS, tl.program_id(0), N, E, BLOCK_M, BLOCK_N, GROUP_M)
-    if not found:
-        return
-    lm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
-    rn = n_tile * BLOCK_N + tl.arange(0, BLOCK_N)
-    rk = tl.arange(0, BLOCK_K)
-    m = (lm < rows_e)[:, None]
-    rows = row_start + lm
-    a_ptrs = H8 + rows[:, None] * K + rk[None, :]
-    b_ptrs = WD8 + expert * (N * K) + rn[None, :] * K + rk[:, None]
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for _ in range(0, K, BLOCK_K):
-        acc = tl.dot(tl.load(a_ptrs, mask=m, other=0.0), tl.load(b_ptrs), acc)
-        a_ptrs += BLOCK_K
-        b_ptrs += BLOCK_K
-    acc = acc / (tl.load(SC + 2) * tl.load(WSD + expert))
-    tl.store(OUT + rows[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=m)
-
-
-@triton.jit
 def _fp8_moe_down_dgrad_swiglu_kernel(DY, TOK, P, H8, DP, WD, GU8, DGU8, OFFS, SC, AMAX, K, I,
                                       E: tl.constexpr, BLOCK_M: tl.constexpr,
                                       BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-                                      GROUP_M: tl.constexpr):
+                                      GROUP_M: tl.constexpr, PLAN):
     """Gather dy by token and reuse dy @ Wd for both the router derivative
     and the probability-scaled SwiGLU backward. Record the amax of the
     weighted dy for the down-projection weight gradient."""
-    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
-        OFFS, tl.program_id(0), I, E, BLOCK_M, BLOCK_N, GROUP_M)
+    if PLAN is not None:
+        found, expert, row_start, rows_e, m_tile, n_tile = _scheduled_tile(PLAN, tl.program_id(0), I, BLOCK_N)
+    else:
+        found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
+            OFFS, tl.program_id(0), I, E, BLOCK_M, BLOCK_N, GROUP_M)
     if not found:
         return
     lm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -1861,31 +1855,6 @@ def _fp8_moe_down_dgrad_swiglu_kernel(DY, TOK, P, H8, DP, WD, GU8, DGU8, OFFS, S
     tl.store(out_ptrs, tl.clamp(d_gate * q, -57344.0, 57344.0).to(tl.float8e5), mask=m)
     tl.store(out_ptrs + I, tl.clamp(d_up * q, -57344.0, 57344.0).to(tl.float8e5), mask=m)
     tl.atomic_max(AMAX + 3, tl.maximum(tl.max(tl.abs(d_gate)), tl.max(tl.abs(d_up))))
-
-
-@triton.jit
-def _fp8_moe_dgrad_kernel(DGU8, W8T, OFFS, SC, WS, OUT, N, K,
-                          E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                          BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr):
-    """Per expert e: dx = d_gu8 @ W8[e] (fp8 MMA); B read from W8^T (K-contiguous)."""
-    found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
-        OFFS, tl.program_id(0), N, E, BLOCK_M, BLOCK_N, GROUP_M)
-    if not found:
-        return
-    lm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
-    rn = n_tile * BLOCK_N + tl.arange(0, BLOCK_N)
-    rk = tl.arange(0, BLOCK_K)
-    m = (lm < rows_e)[:, None]
-    rows = row_start + lm
-    a_ptrs = DGU8 + rows[:, None] * K + rk[None, :]
-    b_ptrs = W8T + expert * (N * K) + rn[None, :] * K + rk[:, None]
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for _ in range(0, K, BLOCK_K):
-        acc = tl.dot(tl.load(a_ptrs, mask=m, other=0.0), tl.load(b_ptrs), acc)
-        a_ptrs += BLOCK_K
-        b_ptrs += BLOCK_K
-    acc = acc / (tl.load(SC + 3) * tl.load(WS + expert))
-    tl.store(OUT + rows[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=m)
 
 
 @triton.jit
@@ -1968,6 +1937,20 @@ def _fp8_quantize_experts(w: torch.Tensor):
     return (w.detach() * q[:, None, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), q
 
 
+def _fp8_moe_project(x, w, offsets, scale, wscale, *, backward):
+    """FP8 projection in expert order for the materialized top-k reduction."""
+    rows, inner = x.shape
+    experts, dim, _ = w.shape
+    out = torch.empty(rows, dim, device=x.device, dtype=torch.bfloat16)
+    bm = bn = 128 if backward else 64
+    bk = 64 if backward else (128 if inner % 128 == 0 else (64 if inner % 64 == 0 else 32))
+    _grouped_gemm_kernel[((triton.cdiv(rows, bm) + experts) * (dim // bn),)](
+        x, w, offsets, out, inner, dim, *x.stride(), *w.stride(), dim, 1,
+        experts, bm, bn, bk, 8, None, None, None, scale, wscale,
+        num_warps=4, num_stages=4 if backward else 3)
+    return out
+
+
 class _FP8Experts(torch.autograd.Function):
     """Quantize each token once, then gather in the expert GEMMs. Retain
     gate/up and SwiGLU activations in e4m3, with per-expert e4m3 weight
@@ -1990,24 +1973,28 @@ class _FP8Experts(torch.autograd.Function):
         gu8 = torch.empty(R, twoI, device=dev, dtype=torch.float8_e4m3fn)
         h8 = torch.empty(R, I, device=dev, dtype=torch.float8_e4m3fn)
         bn = 32 if I % 64 else 64
+        schedule = _schedule_experts(w_d, top_k, T_)
+        plan = _expert_schedule(offsets, token_index, 128, 32) if schedule else None
         _fp8_moe_swiglu_fwd_kernel[((triton.cdiv(R, 128) + E) * (I // bn),)](
             x8, token_index, w8, offsets, scale, q_gu, gu8, h8, amax, D, I,
-            E=E, BLOCK_M=128, BLOCK_N=bn, BLOCK_K=64, GROUP_M=8, num_warps=4, num_stages=4)
-        out = torch.empty(R, D, device=dev, dtype=torch.bfloat16)
-        _fp8_moe_down_fwd_kernel[((triton.cdiv(R, 64) + E) * (D // 64),)](
-            h8, wd8, offsets, scale, q_d, out, D, I,
-            E=E, BLOCK_M=64, BLOCK_N=64, BLOCK_K=128 if I % 128 == 0 else bn,
-            GROUP_M=8, num_warps=4, num_stages=3)
+            E=E, BLOCK_M=128, BLOCK_N=bn, BLOCK_K=64, GROUP_M=8, PLAN=plan,
+            num_warps=4, num_stages=4)
+        ctx.schedule = schedule
+        scatter = _scatter_plan(offsets, token_index, wd8) if schedule else None
         ctx.save_for_backward(x8, w8.transpose(1, 2).contiguous(), q_gu,
                               w_d.to(torch.bfloat16).contiguous(), gu8, h8, offsets,
-                              inverse_permutation, token_index, scale, amax, weights)
+                              inverse_permutation, token_index, scale, amax, weights, scatter)
         ctx.top_k = top_k
+        if scatter is not None:
+            return _routed_sum_gemm(h8, wd8, offsets, token_index, top_k, scatter,
+                                    weights, scale[2:], q_d)
+        out = _fp8_moe_project(h8, wd8, offsets, scale[2:], q_d, backward=False)
         return _sum_topk_rows(out * weights[:, None], inverse_permutation, top_k).to(x.dtype)
 
     @staticmethod
     def backward(ctx, dout):
         (x8, w8t, q_gu, wd, gu8, h8, offsets, inverse_permutation, token_index,
-         scale, amax, weights) = ctx.saved_tensors
+         scale, amax, weights, scatter) = ctx.saved_tensors
         dout = dout.to(torch.bfloat16).contiguous()
         R, D = token_index.numel(), dout.shape[1]
         E, _, I = wd.shape
@@ -2015,13 +2002,18 @@ class _FP8Experts(torch.autograd.Function):
         dgu8 = torch.empty(R, 2 * I, device=dev, dtype=torch.float8_e5m2)
         bn = 32 if I % 64 else 64
         dp = torch.empty(R, I // bn, device=dev, dtype=torch.float32)
+        plan = _expert_schedule(offsets, token_index, 64, 32) if ctx.schedule else None
         _fp8_moe_down_dgrad_swiglu_kernel[((triton.cdiv(R, 64) + E) * (I // bn),)](
             dout, token_index, weights, h8, dp, wd, gu8, dgu8, offsets, scale, amax, D, I,
-            E=E, BLOCK_M=64, BLOCK_N=bn, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=4)
-        dx = torch.empty(R, D, device=dev, dtype=torch.bfloat16)
-        _fp8_moe_dgrad_kernel[((triton.cdiv(R, 128) + E) * (D // 128),)](
-            dgu8, w8t, offsets, scale, q_gu, dx, D, 2 * I,
-            E=E, BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, num_warps=4, num_stages=4)
+            E=E, BLOCK_M=64, BLOCK_N=bn, BLOCK_K=32, GROUP_M=8, PLAN=plan,
+            num_warps=4, num_stages=4)
+        if not _can_scatter(w8t):
+            scatter = None
+        if scatter is not None:
+            dx = _routed_sum_gemm(dgu8, w8t, offsets, token_index, ctx.top_k, scatter,
+                                  None, scale[3:], q_gu)
+        else:
+            dx = _fp8_moe_project(dgu8, w8t, offsets, scale[3:], q_gu, backward=True)
         counts = torch.diff(offsets, prepend=offsets.new_zeros(1))
         order = torch.argsort(counts, descending=True).to(torch.int32)  # largest expert first
         dw_gu = torch.empty(E, 2 * I, D, device=dev, dtype=torch.float32)
@@ -2033,7 +2025,7 @@ class _FP8Experts(torch.autograd.Function):
         _fp8_moe_wgrad_rows_kernel[(D // 128 * (I // wd_bn), triton.cdiv(R, FP8_MOE_WGRAD_CHUNK) + E)](
             dout, h8, token_index, weights, offsets, dw_d, scale[4:], scale[2:], D, I, CH=FP8_MOE_WGRAD_CHUNK, E=E,
             BLOCK_R=32, BLOCK_M=128, BLOCK_N=wd_bn, num_warps=4, num_stages=3)
-        dxn = _sum_topk_rows(dx, inverse_permutation, ctx.top_k)
+        dxn = dx if scatter is not None else _sum_topk_rows(dx, inverse_permutation, ctx.top_k)
         return dxn, dw_gu, dw_d, None, None, None, None, None, None, dp.sum(1).to(weights.dtype)
 
 
@@ -2171,14 +2163,20 @@ def _grouped_gemm_kernel(
     X, W, OFFS, OUT, K: tl.constexpr, N: tl.constexpr,
     stride_xr, stride_xk, stride_we, stride_wn, stride_wk, stride_or, stride_on,
     E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr, PLAN, TOK, P,
+    GROUP_TILES: tl.constexpr, PLAN, TOK, P, SX, SW,
 ):
-    """OUT[r] = X[r] @ B_e^T for rows r of group e, B_e[n, k] = W[e, n, k] (any strides)."""
+    """Project rows with their expert weights, optionally dequantizing
+    FP8 operands and accumulating the result directly in token order.
+    With a plan each y-grid slice owns GROUP_TILES output column tiles.
+    Otherwise GROUP_TILES is the row grouping for the ordinary GEMM.
+    """
     if PLAN is not None:
-        found, expert, row_start, rows_e, m_tile, n_tile = _scheduled_tile(PLAN, tl.program_id(0), N, BLOCK_N)
+        found, expert, row_start, rows_e, m_tile, n_tile = _scheduled_tile(
+            PLAN, tl.program_id(0), GROUP_TILES * BLOCK_N, BLOCK_N)
+        n_tile += tl.program_id(1) * GROUP_TILES
     else:
         found, expert, row_start, rows_e, m_tile, n_tile = _expert_tile(
-            OFFS, tl.program_id(0), N, E, BLOCK_M, BLOCK_N, GROUP_M)
+            OFFS, tl.program_id(0), N, E, BLOCK_M, BLOCK_N, GROUP_TILES)
     if not found:
         return
     rm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -2197,6 +2195,8 @@ def _grouped_gemm_kernel(
         x_ptrs += BLOCK_K * stride_xk
         w_ptrs += BLOCK_K * stride_wk
     rows = row_start + rm
+    if SX is not None:
+        acc = acc / (tl.load(SX) * tl.load(SW + expert))
     if TOK is not None:
         # Only used for full-width output tiles. Preserve the bf16
         # projection and the compiled fp32 top-k product and reduction.
@@ -2229,13 +2229,13 @@ def _grouped_gemm(x, w, offs, *, transpose_w=False):
     max_tiles = (triton.cdiv(R, bm) + E) * triton.cdiv(N, bn)
     _grouped_gemm_kernel[(max_tiles,)](
         x, w, offs, out, K, N, x.stride(0), x.stride(1), se, sn, sk, out.stride(0), out.stride(1),
-        E=E, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=8,
-        PLAN=None, TOK=None, P=None, num_warps=warps, num_stages=3,
+        E=E, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_TILES=8,
+        PLAN=None, TOK=None, P=None, SX=None, SW=None, num_warps=warps, num_stages=3,
     )
     return out
 
 
-def _routed_sum_gemm(x, w, offs, tokens, top_k, weights=None):
+def _routed_sum_gemm(x, w, offs, tokens, top_k, plan, weights=None, sx=None, sw=None):
     """Scatter contributions straight into a token-major fp32 accumulator.
     With router weights compute the down projection, otherwise the input
     derivative using the transposed gate/up projection.
@@ -2244,18 +2244,18 @@ def _routed_sum_gemm(x, w, offs, tokens, top_k, weights=None):
     experts = w.shape[0]
     se, sn, sk = w.stride()
     dim = w.shape[1]
-    if weights is None:
+    if weights is None and sx is None:  # FP8 already stores a transposed weight
         dim = w.shape[2]
         sn, sk = sk, sn
     out = torch.zeros((rows // top_k, dim), device=x.device, dtype=torch.float32)
     bm, bn = 64, 128
     bk = 64 if inner % 64 == 0 else 32
-    parts = 48 if weights is not None else 16
-    plan = _expert_schedule(offs, rows, bm, parts, experts)
-    _grouped_gemm_kernel[(plan.shape[0] * (dim // bn),)](
-        x, w, offs, out, inner, dim, *x.stride(), se, sn, sk, dim, 1, experts, bm, bn, bk, 1,
-        plan, tokens, weights, num_warps=4, num_stages=3)
-    return out.to(x.dtype)
+    split = 2 if w.numel() * w.element_size() > _SCATTER_BANK_BYTES and dim % 256 == 0 else 1
+    cols = dim // (bn * split)
+    _grouped_gemm_kernel[(plan.shape[0] * cols, split)](
+        x, w, offs, out, inner, dim, *x.stride(), se, sn, sk, dim, 1, experts, bm, bn, bk, cols,
+        plan, tokens, weights, sx, sw, num_warps=4, num_stages=3)
+    return out.bfloat16()
 
 
 @triton.jit
@@ -2847,8 +2847,9 @@ def _routed_wgrad_kernel(DY, H, OFFS, TOK, P, ORDER, DW,
 
 
 class _RoutedExperts(torch.autograd.Function):
-    """Keep the inputs and upstream gradients in token order. Only the
-    intermediate states and temporary GEMM outputs expand to top_k rows."""
+    """Keep inputs and upstream gradients in token order. Reuse nearby
+    token rows across experts on high fanout, and skip materializing
+    expanded output matrices when direct accumulation is profitable."""
 
     @staticmethod
     def forward(ctx, x, gate_up, down, offsets, weights, inverse, tokens, top_k, counts,
@@ -2857,34 +2858,24 @@ class _RoutedExperts(torch.autograd.Function):
         # For narrow models, recomputing from the gathered input inside
         # the down backward saves more traffic than it costs in extra MMAs.
         recompute = x.shape[1] <= 512 and x.shape[1] % 128 == 0 and gate_up.is_contiguous()
-        experts, _, inter = down.shape
-        plan = None
-        if (recompute and top_k >= 8 and inter <= 256 and 32 <= experts <= 256
-                and x.shape[0] >= 8192):
-            parts, group = (32, 32) if width == 32 else (48, 16)
-            plan = _expert_schedule(offsets, tokens.numel(), 64, parts, group)
+        schedule = recompute and _schedule_experts(down, top_k, x.shape[0])
+        plan = _expert_schedule(offsets, tokens, 64, 32 if width == 32 else 16) if schedule else None
         gu, h = _swiglu_gemm(x, gate_up, offsets, token_index=tokens, BLOCK_N=width,
                              plan=plan, write_gu=save_activations and not recompute)
         if save_activations:
+            scatter = _scatter_plan(offsets, tokens, down) if schedule else None
             ctx.save_for_backward(x, gate_up, down, gu, h, offsets, weights, inverse,
-                                  tokens, counts, plan)
+                                  tokens, counts, plan, scatter)
             ctx.top_k = top_k
-            # The direct reduction saves a top_k by tokens by dim tensor.
-            # Once the down weights exceed ~12 MiB on GB10 the regular
-            # expert-major product and ordered sum are faster. Keep that
-            # order for evaluation and deterministic algorithms too.
-            direct = (plan is not None and down.numel() <= 6 * 1024**2
-                      and not torch.are_deterministic_algorithms_enabled())
-            ctx.direct_dx = direct and top_k >= 16
-            if direct:
-                return _routed_sum_gemm(h, down, offsets, tokens, top_k, weights)
+            if scatter is not None:
+                return _routed_sum_gemm(h, down, offsets, tokens, top_k, scatter, weights)
         y = _grouped_gemm(h, down, offsets)
         return _sum_topk_rows(y * weights.unsqueeze(-1), inverse, top_k).to(x.dtype)
 
     @staticmethod
     def backward(ctx, dy):
         (x, gate_up, down, gu, h, offsets, weights, inverse,
-         tokens, counts, plan) = ctx.saved_tensors
+         tokens, counts, plan, scatter) = ctx.saved_tensors
         dy = dy.contiguous()
         E, D, I = down.shape
         R = h.shape[0]
@@ -2899,7 +2890,7 @@ class _RoutedExperts(torch.autograd.Function):
         grad = torch.empty((R, 2 * I if recompute else I), device=h.device, dtype=h.dtype)
         dp = torch.empty((R, I // bcol), device=h.device, dtype=torch.float32)
         if plan is not None and bm != 64:
-            plan = _expert_schedule(offsets, R, bm, 8, E)
+            plan = _expert_schedule(offsets, tokens, bm, 32)
         _routed_dgrad_kernel[((triton.cdiv(R, bm) + E) * (I // bcol),)](
             dy, down, h, x, gate_up if recompute else None, offsets, tokens, weights,
             grad, dp, E, D, I, bm, bcol, bk, plan, num_warps=4, num_stages=3)
@@ -2910,8 +2901,10 @@ class _RoutedExperts(torch.autograd.Function):
             dy, h, offsets, tokens, weights, order, ddown, D, I, bm, bn, bk,
             num_warps=4, num_stages=3)
         if recompute:
-            if ctx.direct_dx:
-                dx = _routed_sum_gemm(grad, gate_up, offsets, tokens, ctx.top_k)
+            if not _can_scatter(gate_up):
+                scatter = None
+            if scatter is not None:
+                dx = _routed_sum_gemm(grad, gate_up, offsets, tokens, ctx.top_k, scatter)
             else:
                 dx = _grouped_gemm(grad, gate_up, offsets, transpose_w=True)
             dgate_up = torch.empty_like(gate_up)
@@ -2922,7 +2915,7 @@ class _RoutedExperts(torch.autograd.Function):
             dx = _swiglu_dgrad(gu, grad, gate_up, offsets)
             dgate_up = _swiglu_wgrad(gu, grad, x, offsets, token_index=tokens, order=order,
                                      BLOCK_N=min(64, bn))
-        if not ctx.direct_dx:
+        if scatter is None:
             dx = _sum_topk_rows(dx, inverse, ctx.top_k)
         return (dx, dgate_up, ddown, None,
                 dp.sum(1).to(weights.dtype), None, None, None, None, None)
@@ -4251,8 +4244,10 @@ def _local_router_kernel(X, VALID, IDS, SUMS, GP, DX, T, E: tl.constexpr, K: tl.
     valid = tl.load(VALID + r, mask=r < T, other=0).to(tl.int1)
     x = tl.load(X + idx, mask=mask, other=-float("inf")).to(tl.float32)
     x = tl.where((r < T)[:, None], x, 0.0)
-    s = tl.exp(x - tl.max(x, 1)[:, None])
-    p = s / tl.sum(s, 1)[:, None]
+    shifted = x - tl.max(x, 1)[:, None]
+    s = tl.exp(shifted)
+    z = tl.sum(s, 1)
+    p = s / z[:, None]
     if BACKWARD:
         g = tl.load(GP + j, mask=j < E, other=0.)
         dp = p * (g[None, :] - tl.sum(p * g[None, :], 1)[:, None])
@@ -4260,7 +4255,10 @@ def _local_router_kernel(X, VALID, IDS, SUMS, GP, DX, T, E: tl.constexpr, K: tl.
     else:
         p = tl.where(valid[:, None], p, 0.)
         psum = tl.sum(p, 0)
-        entropy = -tl.sum(p * tl.log(tl.maximum(p, 1.17549435e-38)))
+        # H = log(sum(exp(shifted))) - E_p[shifted]. One log per row.
+        # Avoid 0 * -inf in padded columns and at zero probability.
+        expected = tl.sum(p * tl.where(p > 0, shifted, 0.), 1)
+        entropy = tl.sum(tl.where(valid, tl.log(z) - expected, 0.))
         col = tl.arange(0, BK)
         keep = valid[:, None] & (col[None, :] < K)
         ids = tl.load(IDS + r[:, None] * K + col[None, :], mask=keep, other=0).to(tl.int32)

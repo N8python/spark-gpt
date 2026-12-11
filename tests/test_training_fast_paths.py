@@ -150,12 +150,13 @@ class TrainingFastPathsTest(unittest.TestCase):
                     self.assertEqual(grad[counts == 0].count_nonzero().item(), 0)
 
     def test_expert_schedule_covers_every_tile_once(self):
-        # Non-power-of-two banks, empty experts and a hot expert that
-        # needs several tiles per part. Padding entries must be inert.
-        for bm, parts, group in [(64, 48, 16), (128, 8, 37), (64, 32, 32)]:
+        # Non-power-of-two banks, empty experts and a hot expert. Each
+        # active tile must appear once and padding entries must be inert.
+        for bm, group in [(64, 16), (128, 32), (64, 37)]:
             sizes = [0, 1, 64, 63, 129, 0, 0, 7177, 1026] * 4 + [0]
             offs = torch.tensor(sizes, device="cuda").cumsum(0, dtype=torch.int32)
-            plan = train._expert_schedule(offs, sum(sizes), bm, parts, group).tolist()
+            tokens = torch.cat([torch.arange(n, device="cuda", dtype=torch.int32) for n in sizes])
+            plan = train._expert_schedule(offs, tokens, bm, group).tolist()
             expected, start = [], 0
             for e, count in enumerate(sizes):
                 expected.extend([e, start + j, count - j] for j in range(0, count, bm))
@@ -174,12 +175,13 @@ class TrainingFastPathsTest(unittest.TestCase):
         p = prob.softmax(1).flatten()[perm].bfloat16()
         offsets = torch.bincount(ids, minlength=experts).cumsum(0, dtype=torch.int32)
         inverse = perm.argsort()
+        scatter = train._expert_schedule(offsets, tokens, 64, experts)
         for transpose in (True, False):
             shape = (experts, 2 * inter, d) if transpose else (experts, d, inter)
             w = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
             x = torch.randn(n * k, 2 * inter if transpose else inter,
                             device="cuda", dtype=torch.bfloat16)
-            y = train._routed_sum_gemm(x, w, offsets, tokens, k, None if transpose else p)
+            y = train._routed_sum_gemm(x, w, offsets, tokens, k, scatter, None if transpose else p)
             rows = train._grouped_gemm(x, w, offsets, transpose_w=transpose).float()
             if not transpose:
                 rows *= p.float()[:, None]
