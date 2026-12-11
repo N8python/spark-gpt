@@ -2026,7 +2026,7 @@ def _grouped_gemm_kernel(
     X, W, OFFS, OUT, K: tl.constexpr, N: tl.constexpr,
     stride_xr, stride_xk, stride_we, stride_wn, stride_wk, stride_or, stride_on,
     E: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    GROUP_TILES: tl.constexpr, PLAN, TOK, P, SX, SW,
+    GROUP_TILES: tl.constexpr, PLAN, TOK, P, SX, SW, SINGLE: tl.constexpr = False,
 ):
     """Project rows with their expert weights, optionally dequantizing
     FP8 operands and accumulating the result directly in token order.
@@ -2061,25 +2061,30 @@ def _grouped_gemm_kernel(
     if SX is not None:
         acc = acc / (tl.load(SX) * tl.load(SW + expert))
     if TOK is not None:
-        # Only used for full-width output tiles. Preserve the bf16
-        # projection and the compiled fp32 top-k product and reduction.
+        # Preserve the BF16 projection and the compiled FP32 product.
+        # At top-1 each destination has exactly one writer. Higher fanout
+        # uses full-width tiles and accumulates into a zeroed FP32 buffer.
         tk = tl.load(TOK + rows, mask=row_mask, other=0).to(tl.int32)
         y = acc.to(tl.bfloat16)
         if P is not None:
             p = tl.load(P + rows, mask=row_mask, other=0.0).to(tl.float32)
             y = y.to(tl.float32) * p[:, None]
-        tl.atomic_add(OUT + tk[:, None] * N + rn[None, :], y.to(tl.float32),
-                      mask=row_mask[:, None], sem="relaxed")
+        dst = OUT + tk[:, None] * N + rn[None, :]
+        if SINGLE:
+            tl.store(dst, y.to(tl.bfloat16), mask=row_mask[:, None] & n_mask[None, :])
+        else:
+            tl.atomic_add(dst, y.to(tl.float32), mask=row_mask[:, None], sem="relaxed")
     else:
         tl.store(OUT + rows[:, None] * stride_or + rn[None, :] * stride_on, acc.to(tl.bfloat16),
                  mask=row_mask[:, None] & n_mask[None, :])
 
 
-def _grouped_gemm(x, w, offs, *, transpose_w=False):
+def _grouped_gemm(x, w, offs, *, transpose_w=False, tokens=None, weights=None):
     """x (R, K) bf16 with rows sorted by group; w (E, N, K) bf16, or (E, K, N)
     with transpose_w=True (read through strides, no copy); offs (E,) int32
     cumulative row counts -> (R, N) bf16.  Device-side offsets: no host sync.
-    Tile configs are the measured best for the default MoE shapes on GB10."""
+    For top-1, tokens is a permutation that writes each row directly to
+    its final position, optionally multiplying by the routing weight."""
     R, K = x.shape
     E = w.shape[0]
     N = w.shape[2] if transpose_w else w.shape[1]
@@ -2093,7 +2098,8 @@ def _grouped_gemm(x, w, offs, *, transpose_w=False):
     _grouped_gemm_kernel[(max_tiles,)](
         x, w, offs, out, K, N, x.stride(0), x.stride(1), se, sn, sk, out.stride(0), out.stride(1),
         E=E, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_TILES=8,
-        PLAN=None, TOK=None, P=None, SX=None, SW=None, num_warps=warps, num_stages=3,
+        PLAN=None, TOK=tokens, P=weights, SX=None, SW=None, SINGLE=tokens is not None,
+        num_warps=warps, num_stages=3,
     )
     return out
 
@@ -2732,6 +2738,8 @@ class _RoutedExperts(torch.autograd.Function):
             ctx.top_k = top_k
             if scatter is not None:
                 return _routed_sum_gemm(h, down, offsets, tokens, top_k, scatter, weights)
+        if top_k == 1:
+            return _grouped_gemm(h, down, offsets, tokens=tokens, weights=weights)
         y = _grouped_gemm(h, down, offsets)
         return _sum_topk_rows(y * weights.unsqueeze(-1), inverse, top_k).to(x.dtype)
 
@@ -2769,7 +2777,8 @@ class _RoutedExperts(torch.autograd.Function):
             if scatter is not None:
                 dx = _routed_sum_gemm(grad, gate_up, offsets, tokens, ctx.top_k, scatter)
             else:
-                dx = _grouped_gemm(grad, gate_up, offsets, transpose_w=True)
+                dx = _grouped_gemm(grad, gate_up, offsets, transpose_w=True,
+                                   tokens=tokens if ctx.top_k == 1 else None)
             dgate_up = torch.empty_like(gate_up)
             _routed_gate_wgrad_kernel[((I // bcol) * (D // 128), E)](
                 grad, x, tokens, offsets, order, dgate_up, None, None, 2 * I, D,
@@ -2778,7 +2787,7 @@ class _RoutedExperts(torch.autograd.Function):
             dx = _swiglu_dgrad(gu, grad, gate_up, offsets)
             dgate_up = _swiglu_wgrad(gu, grad, x, offsets, token_index=tokens, order=order,
                                      BLOCK_N=min(64, bn))
-        if scatter is None:
+        if scatter is None and not (recompute and ctx.top_k == 1):
             dx = _sum_topk_rows(dx, inverse, ctx.top_k)
         return (dx, dgate_up, ddown, None,
                 dp.sum(1).to(weights.dtype), None, None, None, None, None)
@@ -2845,7 +2854,7 @@ class Experts(nn.Module):
                 hidden_states, self.gate_up_proj, self.down_proj, sorted_token_indices,
                 inverse_permutation, offsets, top_k, self.fp8_scale, self.fp8_amax, sorted_weights,
             )
-        if (_use_fused_swiglu(hidden_states) and top_k >= 2
+        if (_use_fused_swiglu(hidden_states)
                 and self.hidden_dim % 64 == 0 and self.intermediate_dim % 32 == 0
                 and sorted_weights.dtype == hidden_states.dtype):
             gate_up, down = self.gate_up_proj, self.down_proj
@@ -4147,7 +4156,7 @@ def _expert_exchange_supported(model, shard_muon, normuon, momentum):
     Skip small banks where launch overhead can dominate the exchange."""
     cfg = model.config
     if (not shard_muon or normuon or not 0.5 < momentum <= 1 or FP8_MLP
-            or not FUSED_SWIGLU or cfg.num_experts_per_tok < 2 or not cfg.num_experts
+            or not FUSED_SWIGLU or not cfg.num_experts
             or dist.get_world_size() != 2 or cfg.hidden_size % 64
             or cfg.moe_intermediate_size % 32):
         return False

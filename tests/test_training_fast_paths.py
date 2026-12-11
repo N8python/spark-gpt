@@ -108,7 +108,7 @@ class TrainingFastPathsTest(unittest.TestCase):
         torch.manual_seed(27)
         # Adjacent empty experts, entirely unused first/last experts, one hot
         # expert, non-power-of-two counts and partial tiles on both axes.
-        for dim, inter, experts, k in [(512, 768, 8, 2), (256, 192, 17, 8), (256, 96, 19, 8),
+        for dim, inter, experts, k in [(512, 192, 13, 1), (512, 768, 8, 2), (256, 192, 17, 8), (256, 96, 19, 8),
                                        (384, 128, 9, 4), (128, 64, 7, 2), (768, 96, 17, 4)]:
             with self.subTest(dim=dim, inter=inter, experts=experts):
                 n = 1031
