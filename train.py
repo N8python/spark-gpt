@@ -964,10 +964,10 @@ FUSED_NORM_QKV = True  # --no-fused-norm-qkv: separate input RMSNorm + qkv_proj
 
 def _use_fused_norm_qkv(attn, x: torch.Tensor) -> bool:
     d = x.shape[1]
-    # the dgrad kernel tiles whole rows (power-of-two hidden size); the forward grid
-    # assumes a 128-divisible qkv width
+    # Only the whole-row dgrad kernel needs a power-of-two input width.
+    # The forward tiles 128 columns and the other backward path uses mm.
     return (FUSED_NORM_QKV and TRITON_ATTENTION and _use_fused_qk_rope(x, attn.head_dim)
-            and d % 64 == 0 and d & (d - 1) == 0 and d <= 1024
+            and d % 64 == 0 and d <= 2048
             and attn.qkv_proj.weight.shape[0] % 128 == 0)
 
 
@@ -1180,7 +1180,7 @@ class _NormQKVAttention(torch.autograd.Function):
             dout, q, k, qkv, v_col, out, lse, cu_seqlens, max_seqlen, scale, None, dqkv, v_col,
             qk_norm=(qkv, rstd, q_weight, k_weight, cos_table, sin_table, position_ids),
             row_scale=rstd_in, attn_tiles=attn_tiles)
-        if D <= NORM_QKV_FUSED_DGRAD_MAX_D:
+        if D <= NORM_QKV_FUSED_DGRAD_MAX_D and (D & (D - 1)) == 0:
             dx = torch.empty_like(x)
             cfg = NORM_QKV_DGRAD_CFG
             _norm_qkv_dgrad_kernel[(triton.cdiv(T_, cfg["BLOCK_M"]),)](
@@ -2452,25 +2452,41 @@ def _swiglu_bwd_mat_kernel(GU, DH, RS, DGU, R, I, BLOCK_R: tl.constexpr, BLOCK_I
 
 
 @triton.jit
-def _down_dgrad_swiglu_kernel(DY, WD, GU, RSTD, DGU, D: tl.constexpr, I: tl.constexpr,
+def _down_dgrad_swiglu_kernel(DY, WD, GU, H, WGT, RSTD, DGU, D: tl.constexpr, I: tl.constexpr,
                               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                               BLOCK_K: tl.constexpr):
     """dout = dy @ W_down followed by d_gu = SwiGLU'(gu, rstd * dout).
     Only d_gu goes to memory. The bf16 cast on dout matches a separate GEMM.
-    The caller checks tile divisibility and dense row-major layout."""
+    For small D the two gate/up products cost less than storing GU in
+    forward and loading it here. Redo them using the same folded weight,
+    K order, rstd and bf16 rounding. All matrices are contiguous and the
+    caller checks that the tiles divide the dimensions."""
     pid = tl.program_id(0)
     m = pid // (I // BLOCK_N) * BLOCK_M + tl.arange(0, BLOCK_M)
     n = pid % (I // BLOCK_N) * BLOCK_N + tl.arange(0, BLOCK_N)
     k = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    if GU is None:
+        g_acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        u_acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for k0 in range(0, D, BLOCK_K):
-        dy = tl.load(DY + m[:, None] * D + k0 + k[None, :])
+        rows = m[:, None] * D + k0 + k[None, :]
+        dy = tl.load(DY + rows)
         wd = tl.load(WD + (k0 + k[:, None]) * I + n[None, :])
+        if GU is None:
+            x = tl.load(H + rows)
+            w = WGT + (k0 + k[:, None]) * (2 * I) + n[None, :]
+            g_acc = tl.dot(x, tl.load(w), g_acc)
+            u_acc = tl.dot(x, tl.load(w + I), u_acc)
         acc = tl.dot(dy, wd, acc)
     off = m[:, None] * (2 * I) + n[None, :]
     r = tl.load(RSTD + m)
-    g = tl.load(GU + off).to(tl.float32)
-    u = tl.load(GU + off + I).to(tl.float32)
+    if GU is None:
+        g = (g_acc * r[:, None]).to(tl.bfloat16).to(tl.float32)
+        u = (u_acc * r[:, None]).to(tl.bfloat16).to(tl.float32)
+    else:
+        g = tl.load(GU + off).to(tl.float32)
+        u = tl.load(GU + off + I).to(tl.float32)
     dout = acc.to(tl.bfloat16).to(tl.float32) * r[:, None]
     dg, du = _swiglu_tiles(g, u, dout)
     tl.store(DGU + off, dg)
@@ -2492,7 +2508,9 @@ class _NormSwiGLU(torch.autograd.Function):
     produce both SwiGLU gradients directly, without materializing dout."""
     @staticmethod
     def forward(ctx, h, norm_w, w_gu, eps, w_down=None):
-        out, gu, wp, offs, rstd = _norm_swiglu_fwd(h, norm_w, w_gu, eps)
+        recompute = w_down is not None and h.shape[1] <= 512 and h.is_contiguous()
+        out, gu, wp, offs, rstd = _norm_swiglu_fwd(
+            h, norm_w, w_gu, eps, write_gu=not recompute)
         if w_down is not None:
             wd = w_down.to(torch.bfloat16)
             ctx.save_for_backward(h, norm_w, w_gu, wp, gu, offs, rstd, wd.contiguous(), out)
@@ -2505,14 +2523,21 @@ class _NormSwiGLU(torch.autograd.Function):
         h, norm_w, w_gu, wp, gu, offs, rstd, *down = ctx.saved_tensors
         dout = dout.contiguous()
         rows, dim = h.shape
-        inter = gu.shape[1] // 2
+        inter = wp.shape[1] // 2
         if down:
             wd, out = down
             dwd = dout.t() @ out
-            dgu = torch.empty_like(gu)
-            _down_dgrad_swiglu_kernel[(rows // 64 * (inter // 128),)](
-                dout, wd, gu, rstd, dgu, dim, inter, BLOCK_M=64, BLOCK_N=128, BLOCK_K=64,
-                num_warps=4 if dim >= 1024 else 8, num_stages=3)
+            dgu = torch.empty((rows, 2 * inter), device=h.device, dtype=h.dtype)
+            if gu is None:
+                bn, bk, warps, stages = 64, 32, 4, 3
+                wgt = wp[0].t().contiguous()
+            else:
+                bn, bk = (64 if dim >= 1536 else 128), 64
+                warps, stages = (4 if dim >= 768 else 8), (4 if bn == 64 else 3)
+                wgt = None
+            _down_dgrad_swiglu_kernel[(rows // 64 * (inter // bn),)](
+                dout, wd, gu, h, wgt, rstd, dgu, dim, inter,
+                BLOCK_M=64, BLOCK_N=bn, BLOCK_K=bk, num_warps=warps, num_stages=stages)
         elif dim > SWIGLU_FUSED_BWD_MAX_D:
             dgu = torch.empty_like(gu)
             _swiglu_bwd_mat_kernel[(triton.cdiv(rows, 16), triton.cdiv(inter, 128))](
@@ -2776,7 +2801,7 @@ class Block(nn.Module):
                 out = _norm_swiglu_fwd(h, norm.weight, self.mlp.gate_up_proj.weight,
                                         norm.eps, write_gu=False)[0]
                 return h + self.mlp.down_proj(out), None, None
-            if (h.shape[0] % 64 == 0 and h.shape[1] in (512, 1024)
+            if (h.shape[0] % 64 == 0 and 256 <= h.shape[1] <= 2048 and h.shape[1] % 64 == 0
                     and self.mlp.down_proj.weight.shape[1] % 128 == 0):
                 y = _NormSwiGLU.apply(h, norm.weight, self.mlp.gate_up_proj.weight,
                                        norm.eps, self.mlp.down_proj.weight)
@@ -3367,7 +3392,7 @@ def _bmm_epilogue_supported(rows: int, cols: int) -> bool:
     """The Triton path needs tiles that divide the (rows <= cols) NS operands.
     Every product in the iteration is (rows x rows) @ (rows x cols) or the
     (rows x cols) @ (cols x rows) Gram matrix, so this covers all three."""
-    return triton is not None and rows % 128 == 0 and cols % 64 == 0
+    return triton is not None and rows % 64 == 0 and cols % 64 == 0
 
 
 def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_out=False,
@@ -3383,24 +3408,25 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_
     batch, m, k = A.shape
     n = B.shape[-1]
     # Supported widths can end in a 64-column tile (e.g. 576).
+    block_m = 128 if m % 128 == 0 else 64
     block_n = 256 if n % 256 == 0 else (128 if n % 128 == 0 else 64)
     block_k = 64 if k % 64 == 0 else 32
     if symmetric:
         # The first two products of Newton-Schulz are symmetric. Compute
         # one triangle using the same K order, mirror off-diagonal tiles.
         assert m == n and update is None and not rowsq
-        block_n = 128
+        block_n = block_m
         if m <= 512:
             block_k = 32
     if C is None:
         C, strides_c = out, (0, 0, 0)
     else:
         strides_c = C.stride()
-    tiles_m = m // 128
+    tiles_m = m // block_m
     grid = (tiles_m * (tiles_m + 1) // 2 if symmetric else tiles_m * (n // block_n), batch)
     p_ptrs, spm, spn, neg_lr = update if update is not None else (out, 0, 0, 0.0)
     if rowsq:  # one slot per (tile along the summed axis, entry of the kept axis)
-        tiles, kept = (n // block_n, m) if rowsq == 1 else (m // 128, n)
+        tiles, kept = (n // block_n, m) if rowsq == 1 else (tiles_m, n)
         sq = torch.empty((batch, tiles, kept), device=out.device, dtype=torch.float32)
     else:
         sq, tiles, kept = out, 0, 0
@@ -3410,8 +3436,8 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_
         float(alpha), float(beta), p_ptrs, spm, spn, float(neg_lr),
         sq, tiles * kept, kept,
         HAS_C=C is not out, UPDATE=update is not None, WRITE_OUT=write_out, ROWSQ=rowsq, SYMMETRIC=symmetric,
-        BLOCK_M=128, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
-        num_warps=8 if block_n == 256 else 4,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
+        num_warps=8 if block_n == 256 and block_m == 128 else 4,
         num_stages=3 if block_n == 256 else 4,
     )
     return (out, sq.sum(dim=1)) if rowsq else out

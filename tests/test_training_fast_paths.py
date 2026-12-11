@@ -13,7 +13,7 @@ class TrainingFastPathsTest(unittest.TestCase):
         # Include an odd number of tiles, a non-contiguous input, and the
         # 64-column tail allowed by _bmm_epilogue_supported.
         torch.manual_seed(58)
-        for rows, cols in [(128, 192), (384, 576), (512, 1536), (1024, 1024)]:
+        for rows, cols in [(128, 192), (192, 512), (384, 576), (512, 1536), (1024, 1024)]:
             for tall in (True, False):
                 with self.subTest(rows=rows, cols=cols, tall=tall):
                     shape = (2, cols, rows) if tall else (2, rows, cols)
@@ -35,7 +35,8 @@ class TrainingFastPathsTest(unittest.TestCase):
 
     def test_fused_down_projection_against_separate_and_fp32(self):
         torch.manual_seed(121)
-        for dim, inter in [(512, 1536), (1024, 3072), (512, 640)]:
+        for dim, inter in [(256, 768), (384, 1152), (512, 1536), (768, 2304),
+                           (1024, 3072), (1536, 4608), (512, 640)]:
             with self.subTest(dim=dim, inter=inter):
                 rows = 320
                 h = torch.randn(rows, dim, device="cuda", dtype=torch.bfloat16)
@@ -45,6 +46,7 @@ class TrainingFastPathsTest(unittest.TestCase):
                 # Non-contiguous incoming gradients and projection weights.
                 probe = torch.randn(dim, rows, device="cuda", dtype=h.dtype).t()
                 down = down.t().contiguous().t()
+
                 def run(mode):
                     params = [v.detach().requires_grad_() for v in
                               (h.float() if mode == "fp32" else h, scale, gate_up, down)]

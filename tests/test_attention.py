@@ -173,6 +173,11 @@ class NormQKVAttentionTest(unittest.TestCase):
     def test_fused_norm_qkv_block_tracks_fp32_reference(self):
         self._check(512)  # whole-row fused dgrad kernel
 
+    def test_fused_norm_qkv_non_power_of_two_width(self):
+        for hidden in (384, 768, 1536):
+            with self.subTest(hidden=hidden):
+                self._check(hidden)
+
     def test_fused_norm_qkv_block_wide_tracks_fp32_reference(self):
         self._check(1024)  # GEMM + norm-backward dgrad
 
