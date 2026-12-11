@@ -398,8 +398,8 @@ def _attn_fwd_kernel(Q, K, V, O, LSE, CU, stride_v, v_col, SM_SCALE: tl.constexp
     online softmax over the segment's keys up to the block's last row. GQA reads
     kv head h // (HQ // HKV). Writes O and the row log-sum-exp in base 2."""
     mb = tl.program_id(0)
-    seq = tl.program_id(1)
-    h = tl.program_id(2)
+    h = tl.program_id(1)
+    seq = tl.program_id(2)
     start = tl.load(CU + seq)
     end = tl.load(CU + seq + 1)
     q_lo = start + mb * BLOCK_M
@@ -560,8 +560,8 @@ def _attn_bwd_dq_kernel(Q, K, V, O, DO, LSE, DELTA, DQ, CU, stride_v, v_col,
     d(pre-norm q) into dqkv (DQ = dqkv base) plus a q-norm weight-gradient partial."""
     HALF: tl.constexpr = D // 2
     mb = tl.program_id(0)
-    seq = tl.program_id(1)
-    h = tl.program_id(2)
+    h = tl.program_id(1)
+    seq = tl.program_id(2)
     rh = tl.arange(0, HALF)
     if FUSE_QK:
         pidx = (mb * n_seq + seq) * HQ + h
@@ -790,7 +790,9 @@ def _triton_attention_fwd(q, k, v_src, v_col, cu_seqlens, max_seqlen, scale, att
             SM_SCALE=scale, HQ=n_heads, HKV=k.shape[1], D=head_dim,
             BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
     else:
-        _attn_fwd_kernel[(triton.cdiv(max_seqlen, 128), cu_seqlens.shape[0] - 1, n_heads)](
+        # Adjacent GQA query heads reuse the same document's K/V tiles.
+        # Use this order in dQ too, keeping the reduction indices unchanged.
+        _attn_fwd_kernel[(triton.cdiv(max_seqlen, 128), n_heads, cu_seqlens.shape[0] - 1)](
             q, k, v_src, out, lse, cu_seqlens, v_src.stride(0), v_col, SM_SCALE=scale, HQ=n_heads,
             HKV=k.shape[1], D=head_dim, BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
     return out, lse
@@ -819,7 +821,7 @@ def _triton_attention_bwd(dout, q, k, v_src, v_col, out, lse, cu_seqlens, max_se
         dwq_rows = n_tiles * n_heads
     else:
         grid_kv = (triton.cdiv(max_seqlen, 128), n_seq, n_kv)
-        grid_q = (triton.cdiv(max_seqlen, 128), n_seq, n_heads)
+        grid_q = (triton.cdiv(max_seqlen, 128), n_heads, n_seq)
         dwk_rows = grid_kv[0] * n_seq * n_kv
         dwq_rows = grid_q[0] * n_seq * n_heads
     if fuse:
@@ -1098,7 +1100,7 @@ def _norm_qkv_qk_rope_fwd_kernel(
 
 
 NORM_QKV_FWD_CFG = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
-NORM_QKV_QK_ROPE_FWD_CFG = dict(BLOCK_M=64, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
+NORM_QKV_QK_ROPE_FWD_CFG = dict(BLOCK_M=64, BLOCK_K=32, num_warps=4, num_stages=4)
 NORM_QKV_DGRAD_CFG = dict(BLOCK_M=32, BLOCK_R=32, num_warps=8, num_stages=3)
 # The whole-row dgrad tile keeps BLOCK_M small, so every 32 rows re-read all of W'. At
 # hidden 512 that still beats GEMM + norm backward (1.25 vs 1.69 ms/layer); at 1024
@@ -1129,7 +1131,8 @@ class _NormQKVAttention(torch.autograd.Function):
             q = torch.empty(T_, n_heads, head_dim, device=x.device, dtype=x.dtype)
             k = torch.empty(T_, n_kv_heads, head_dim, device=x.device, dtype=x.dtype)
             rstd = torch.empty(T_, n_heads + n_kv_heads, device=x.device, dtype=torch.float32)
-            cfg = NORM_QKV_QK_ROPE_FWD_CFG
+            # For the larger projection, finish a row tile before moving on.
+            cfg = dict(NORM_QKV_QK_ROPE_FWD_CFG, GROUP_M=1 if D >= 1024 else 8)
             _norm_qkv_qk_rope_fwd_kernel[(triton.cdiv(T_, cfg["BLOCK_M"]) * (N // 128),)](
                 x, wp.t().contiguous(), qkv, rstd_in, q_weight, k_weight, cos_table, sin_table,
                 position_ids, q, k, rstd, T_, N, EPS=eps, QK_EPS=qk_eps,
@@ -2441,50 +2444,83 @@ def _swiglu_bwd_mat_kernel(GU, DH, RS, DGU, R, I, BLOCK_R: tl.constexpr, BLOCK_I
     tl.store(DGU + rr[:, None] * (2 * I) + (ri + I)[None, :], du, mask=m)
 
 
-class _NormSwiGLU(torch.autograd.Function):
-    """SwiGLU(gate_up(rmsnorm(h))) for a dense MLP: _FusedSwiGLU with the
-    post-attention RMSNorm folded in, as _NormQKVAttention does for qkv. The norm
-    weight is folded into the gate_up weight (W' = W * w), the GEMM normalizes on
-    the fly, and the normalized input is never written or saved. Backward: with
-    dh scaled by rstd, both SwiGLU kernels yield G' = rstd * d_gu, so dW' = G'^T h
-    and P' = G' W'; the norm backward on P' stays a torch op, which inductor fuses
-    with the residual-gradient add."""
+@triton.jit
+def _down_dgrad_swiglu_kernel(DY, WD, GU, RSTD, DGU, D: tl.constexpr, I: tl.constexpr,
+                              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                              BLOCK_K: tl.constexpr):
+    """dout = dy @ W_down followed by d_gu = SwiGLU'(gu, rstd * dout).
+    Only d_gu goes to memory. The bf16 cast on dout matches a separate GEMM.
+    The caller checks tile divisibility and dense row-major layout."""
+    pid = tl.program_id(0)
+    m = pid // (I // BLOCK_N) * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = pid % (I // BLOCK_N) * BLOCK_N + tl.arange(0, BLOCK_N)
+    k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for k0 in range(0, D, BLOCK_K):
+        dy = tl.load(DY + m[:, None] * D + k0 + k[None, :])
+        wd = tl.load(WD + (k0 + k[:, None]) * I + n[None, :])
+        acc = tl.dot(dy, wd, acc)
+    off = m[:, None] * (2 * I) + n[None, :]
+    r = tl.load(RSTD + m)
+    g = tl.load(GU + off).to(tl.float32)
+    u = tl.load(GU + off + I).to(tl.float32)
+    dout = acc.to(tl.bfloat16).to(tl.float32) * r[:, None]
+    dg, du = _swiglu_tiles(g, u, dout)
+    tl.store(DGU + off, dg)
+    tl.store(DGU + off + I, du)
 
+
+class _NormSwiGLU(torch.autograd.Function):
+    """Dense SwiGLU with the RMSNorm gain folded into the gate/up weights.
+    When w_down is supplied, include the down projection so its dgrad can
+    produce both SwiGLU gradients directly, without materializing dout."""
     @staticmethod
-    def forward(ctx, h, norm_w, w_gu, eps):
+    def forward(ctx, h, norm_w, w_gu, eps, w_down=None):
         wp = (w_gu * norm_w).to(torch.bfloat16).unsqueeze(0)
         offs = torch.full((1,), h.shape[0], device=h.device, dtype=torch.int32)
         rstd = torch.empty(h.shape[0], device=h.device, dtype=torch.float32)
-        # 64x64 (the plain kernel's tiles) is best at hidden 512; at 1024, 128x64
-        # with 4 stages runs 9.0 vs 10.4 ms (GB10, 49k rows, I=3072)
         cfg = dict(BLOCK_M=128, num_stages=4) if h.shape[1] >= 1024 else {}
         gu, out = _swiglu_gemm(h, wp, offs, rstd=rstd, eps=eps, **cfg)
+        if w_down is not None:
+            wd = w_down.to(torch.bfloat16)
+            ctx.save_for_backward(h, norm_w, w_gu, wp, gu, offs, rstd, wd.contiguous(), out)
+            return out @ wd.t()
         ctx.save_for_backward(h, norm_w, w_gu, wp, gu, offs, rstd)
         return out
 
     @staticmethod
     def backward(ctx, dout):
-        h, norm_w, w_gu, wp, gu, offs, rstd = ctx.saved_tensors
+        h, norm_w, w_gu, wp, gu, offs, rstd, *down = ctx.saved_tensors
         dout = dout.contiguous()
-        if h.shape[1] > SWIGLU_FUSED_BWD_MAX_D and triton is not None and h.is_cuda:
-            R_, twoI = gu.shape
-            I_ = twoI // 2
+        rows, dim = h.shape
+        inter = gu.shape[1] // 2
+        if down:
+            wd, out = down
+            dwd = dout.t() @ out
             dgu = torch.empty_like(gu)
-            _swiglu_bwd_mat_kernel[(triton.cdiv(R_, 16), triton.cdiv(I_, 128))](
-                gu, dout, rstd, dgu, R_, I_, BLOCK_R=16, BLOCK_I=128, num_warps=4
-            )
+            _down_dgrad_swiglu_kernel[(rows // 64 * (inter // 128),)](
+                dout, wd, gu, rstd, dgu, dim, inter, BLOCK_M=64, BLOCK_N=128, BLOCK_K=64,
+                num_warps=4 if dim >= 1024 else 8, num_stages=3)
+        elif dim > SWIGLU_FUSED_BWD_MAX_D:
+            dgu = torch.empty_like(gu)
+            _swiglu_bwd_mat_kernel[(triton.cdiv(rows, 16), triton.cdiv(inter, 128))](
+                gu, dout, rstd, dgu, rows, inter, BLOCK_R=16, BLOCK_I=128, num_warps=4)
+        else:
+            dgu = None
+
+        # Both paths scale each row of d_gu by rstd, so the input and
+        # weight gradients use unnormalized h and the folded weights.
+        if dgu is not None:
             p = (dgu @ wp[0]).float()
-            hf = h.float()
-            coef = rstd * rstd * (hf * p).sum(-1) / h.shape[1]
-            dh = (p - coef[:, None] * hf).to(h.dtype)
             dwp = (dgu.t() @ h).float()
-            return dh, (dwp * w_gu).sum(0), dwp * norm_w, None
-        p = _swiglu_dgrad(gu, dout, wp, offs, row_scale=rstd).float()
+        else:
+            p = _swiglu_dgrad(gu, dout, wp, offs, row_scale=rstd).float()
+            dwp = _swiglu_wgrad(gu, dout, h, offs, row_scale=rstd)[0].float()
         hf = h.float()
-        coef = rstd * rstd * (hf * p).sum(-1) / h.shape[1]
+        coef = rstd * rstd * (hf * p).sum(-1) / dim
         dh = (p - coef[:, None] * hf).to(h.dtype)
-        dwp = _swiglu_wgrad(gu, dout, h, offs, row_scale=rstd)[0].float()
-        return dh, (dwp * w_gu).sum(0), dwp * norm_w, None
+        grads = (dh, (dwp * w_gu).sum(0), dwp * norm_w, None)
+        return (*grads, dwd.float()) if down else grads
 
 
 class TopKRouter(nn.Module):
@@ -2723,6 +2759,11 @@ class Block(nn.Module):
             return y, None, None
         if _use_fused_norm_mlp(self, h):
             norm = self.post_attention_layernorm
+            if (h.shape[0] % 64 == 0 and h.shape[1] in (512, 1024)
+                    and self.mlp.down_proj.weight.shape[1] % 128 == 0):
+                y = _NormSwiGLU.apply(h, norm.weight, self.mlp.gate_up_proj.weight,
+                                       norm.eps, self.mlp.down_proj.weight)
+                return h + y, None, None
             out = _NormSwiGLU.apply(h, norm.weight, self.mlp.gate_up_proj.weight, norm.eps)
             return h + self.mlp.down_proj(out), None, None
         mlp_input = self.post_attention_layernorm(h)
@@ -3125,7 +3166,7 @@ if triton is not None:
         sab, sam, sak, sbb, sbk, sbn, scb, scm, scn, sob, som, son,
         alpha, beta, P_PTRS, spm, spn, neg_lr, SQ, sqb, sqt,
         HAS_C: tl.constexpr, UPDATE: tl.constexpr, WRITE_OUT: tl.constexpr,
-        ROWSQ: tl.constexpr,
+        ROWSQ: tl.constexpr, SYMMETRIC: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
         GROUP_M: tl.constexpr,
     ):
@@ -3142,14 +3183,19 @@ if triton is not None:
         reduction over the tile axis is deterministic."""
         pid = tl.program_id(0)
         bid = tl.program_id(1)
-        num_pid_m = tl.cdiv(M, BLOCK_M)
-        num_pid_n = tl.cdiv(N, BLOCK_N)
-        num_pid_in_group = GROUP_M * num_pid_n
-        group_id = pid // num_pid_in_group
-        first_pid_m = group_id * GROUP_M
-        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-        pid_n = (pid % num_pid_in_group) // group_size_m
+        if SYMMETRIC:
+            # Triangular tile number i*(i+1)/2 + j where j <= i.
+            pid_m = ((tl.sqrt((8 * pid + 1).to(tl.float32)) - 1.) * 0.5).to(tl.int32)
+            pid_n = pid - pid_m * (pid_m + 1) // 2
+        else:
+            num_pid_m = tl.cdiv(M, BLOCK_M)
+            num_pid_n = tl.cdiv(N, BLOCK_N)
+            num_pid_in_group = GROUP_M * num_pid_n
+            group_id = pid // num_pid_in_group
+            first_pid_m = group_id * GROUP_M
+            group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+            pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+            pid_n = (pid % num_pid_in_group) // group_size_m
         rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = tl.arange(0, BLOCK_K)
@@ -3177,7 +3223,12 @@ if triton is not None:
             tl.store(p_ptrs, tl.load(p_ptrs) + neg_lr * upd)
         else:
             out_ptrs = Out + bid * sob + rm[:, None] * som + rn[None, :] * son
-            tl.store(out_ptrs, acc.to(Out.dtype.element_ty))
+            rounded = acc.to(Out.dtype.element_ty)
+            tl.store(out_ptrs, rounded)
+            if SYMMETRIC:
+                if pid_m != pid_n:
+                    mirror = Out + bid * sob + rn[:, None] * som + rm[None, :] * son
+                    tl.store(mirror, tl.trans(rounded))
         if ROWSQ == 1:
             r = acc.to(Out.dtype.element_ty).to(tl.float32)
             tl.store(SQ + bid * sqb + pid_n * sqt + rm, tl.sum(r * r, axis=1))
@@ -3303,23 +3354,33 @@ def _bmm_epilogue_supported(rows: int, cols: int) -> bool:
 
 
 def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_out=False,
-                  rowsq=0):
+                  rowsq=0, symmetric=False):
     """out = alpha * bmm(A, B) + beta * C with a fixed, shape-derived tile
     config.  No autotuning: every DDP rank must pick the same kernel so the
     Muon updates stay bit-identical across ranks. update = (param pointer
     table (B,) int64, row stride, col stride, -lr): apply the result (rounded
     to out's dtype) to fp32 parameters (and also write out when write_out=True).
+    symmetric=True requires a symmetric result (Gram or its polynomial).
     rowsq = 1 / 2: also return the fp32 sums of squares of out along its last /
     second-to-last axis, shape (B, m) / (B, n), gathered in the same pass."""
     batch, m, k = A.shape
     n = B.shape[-1]
-    block_n = 256 if n % 256 == 0 else 128
+    # Supported widths can end in a 64-column tile (e.g. 576).
+    block_n = 256 if n % 256 == 0 else (128 if n % 128 == 0 else 64)
     block_k = 64 if k % 64 == 0 else 32
+    if symmetric:
+        # The first two products of Newton-Schulz are symmetric. Compute
+        # one triangle using the same K order, mirror off-diagonal tiles.
+        assert m == n and update is None and not rowsq
+        block_n = 128
+        if m <= 512:
+            block_k = 32
     if C is None:
         C, strides_c = out, (0, 0, 0)
     else:
         strides_c = C.stride()
-    grid = ((m // 128) * (n // block_n), batch)
+    tiles_m = m // 128
+    grid = (tiles_m * (tiles_m + 1) // 2 if symmetric else tiles_m * (n // block_n), batch)
     p_ptrs, spm, spn, neg_lr = update if update is not None else (out, 0, 0, 0.0)
     if rowsq:  # one slot per (tile along the summed axis, entry of the kept axis)
         tiles, kept = (n // block_n, m) if rowsq == 1 else (m // 128, n)
@@ -3331,7 +3392,7 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_
         *A.stride(), *B.stride(), *strides_c, *out.stride(),
         float(alpha), float(beta), p_ptrs, spm, spn, float(neg_lr),
         sq, tiles * kept, kept,
-        HAS_C=C is not out, UPDATE=update is not None, WRITE_OUT=write_out, ROWSQ=rowsq,
+        HAS_C=C is not out, UPDATE=update is not None, WRITE_OUT=write_out, ROWSQ=rowsq, SYMMETRIC=symmetric,
         BLOCK_M=128, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
         num_warps=8 if block_n == 256 else 4,
         num_stages=3 if block_n == 256 else 4,
@@ -3402,8 +3463,8 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
     for i in range(steps):
         a, b, c = coeffs[i]
         if use_triton:
-            _bmm_epilogue(X, X.mT, A)
-            _bmm_epilogue(A, A, B, C=A, alpha=c, beta=b)
+            _bmm_epilogue(X, X.mT, A, symmetric=True)
+            _bmm_epilogue(A, A, B, C=A, alpha=c, beta=b, symmetric=True)
             if update is not None and i == steps - 1:
                 # parameters are (rows, cols); X is their transpose when transposed
                 p_ptrs, neg_lr, (sp_r, sp_c) = update

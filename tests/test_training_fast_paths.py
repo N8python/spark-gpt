@@ -1,0 +1,71 @@
+"""Numerical checks for the GB10 training fast paths."""
+import unittest
+
+import torch
+import torch.nn.functional as F
+
+import train
+
+
+@unittest.skipUnless(train.triton is not None and torch.cuda.is_available(), "CUDA + Triton")
+class TrainingFastPathsTest(unittest.TestCase):
+    def test_symmetric_muon_products_are_bit_exact(self):
+        # Include an odd number of tiles, a non-contiguous input, and the
+        # 64-column tail allowed by _bmm_epilogue_supported.
+        torch.manual_seed(58)
+        for rows, cols in [(128, 192), (384, 576), (512, 1536), (1024, 1024)]:
+            for tall in (True, False):
+                with self.subTest(rows=rows, cols=cols, tall=tall):
+                    shape = (2, cols, rows) if tall else (2, rows, cols)
+                    u = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+                    x = u.mT if tall else u
+                    gram = torch.empty((2, rows, rows), dtype=x.dtype, device=x.device)
+                    train._bmm_epilogue(x, x.mT, gram, symmetric=True)
+                    torch.testing.assert_close(gram, x @ x.mT, atol=0, rtol=0)
+                    poly = torch.empty_like(gram)
+                    ref = torch.empty_like(gram)
+                    opts = dict(C=gram, alpha=2.0315, beta=-4.775)
+                    train._bmm_epilogue(gram, gram, ref, **opts)
+                    train._bmm_epilogue(gram, gram, poly, symmetric=True, **opts)
+                    torch.testing.assert_close(poly, ref, atol=0, rtol=0)
+                    # Check that every final update tile gets written.
+                    out = torch.full_like(x, torch.nan)
+                    train._bmm_epilogue(poly, x, out)
+                    torch.testing.assert_close(out, poly @ x, atol=0, rtol=0)
+
+    def test_fused_down_projection_against_separate_and_fp32(self):
+        torch.manual_seed(121)
+        for dim, inter in [(512, 1536), (1024, 3072), (512, 640)]:
+            with self.subTest(dim=dim, inter=inter):
+                rows = 320
+                h = torch.randn(rows, dim, device="cuda", dtype=torch.bfloat16)
+                scale = torch.rand(dim, device="cuda") + 0.5
+                gate_up = torch.randn(2 * inter, dim, device="cuda") * dim ** -0.5
+                down = torch.randn(dim, inter, device="cuda") * inter ** -0.5
+                # Non-contiguous incoming gradients and projection weights.
+                probe = torch.randn(dim, rows, device="cuda", dtype=h.dtype).t()
+                down = down.t().contiguous().t()
+                def run(mode):
+                    params = [v.detach().requires_grad_() for v in
+                              (h.float() if mode == "fp32" else h, scale, gate_up, down)]
+                    x, gain, gu, wd = params
+                    if mode == "fp32":
+                        z = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+                        g, u = F.linear(z * gain, gu).chunk(2, -1)
+                        y = F.linear(F.silu(g) * u, wd)
+                    elif mode == "old":
+                        z = train._NormSwiGLU.apply(x, gain, gu, 1e-6)
+                        y = F.linear(z, wd.bfloat16())
+                    else:
+                        y = train._NormSwiGLU.apply(x, gain, gu, 1e-6, wd)
+                    return (y.detach(), *torch.autograd.grad(y, params, probe.to(y.dtype)))
+
+                old, new, ref = (run(mode) for mode in ("old", "new", "fp32"))
+                torch.testing.assert_close(new[0], old[0], rtol=0, atol=0)
+                for label, a, b, r in zip(("output", "input", "gain", "gate_up", "down"),
+                                          old, new, ref):
+                    old_err = (a.float() - r).norm() / r.norm()
+                    new_err = (b.float() - r).norm() / r.norm()
+                    delta = (a.float() - b.float()).norm() / a.float().norm()
+                    self.assertLess(delta.item(), 0.004, label)
+                    self.assertLess(new_err.item(), old_err.item() + 0.0002, label)
