@@ -69,3 +69,34 @@ class TrainingFastPathsTest(unittest.TestCase):
                     delta = (a.float() - b.float()).norm() / a.float().norm()
                     self.assertLess(delta.item(), 0.004, label)
                     self.assertLess(new_err.item(), old_err.item() + 0.0002, label)
+
+    def test_validation_skips_backward_stores_without_changing_logits(self):
+        torch.manual_seed(347)
+        config = train.ModelConfig(num_hidden_layers=1)
+        model = train.ByteLM(config).cuda().eval()
+        cu = torch.tensor([0, 111, 320], device="cuda", dtype=torch.int32)
+        pos = torch.cat([torch.arange(111), torch.arange(209)]).cuda()
+        ids = torch.randint(0, config.vocab_size, (320,), device="cuda")
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            expected = model(ids, pos, cu, 256).detach()
+            with torch.no_grad():
+                actual = model(ids, pos, cu, 256)
+        self.assertGreater(actual.abs().max().item(), 0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+class ValidationWindowsTest(unittest.TestCase):
+    def test_single_rank_preserves_padding_and_document_metadata(self):
+        import numpy as np
+        ids = np.arange(7)
+        tgt = np.array([1, 2, 3, 4, 5, -100, -100])
+        pos = np.array([0, 1, 2, 0, 1, 0, 1])
+        cu = np.array([0, 3, 5, 7], dtype=np.int32)
+        batch = (ids, tgt, pos, cu, 5)
+        local, count, tokens, nbytes = train._stage_validation([batch], 9, "cpu", 0, 1, 7)
+        self.assertEqual((count, tokens, nbytes), (1, 5, 9))
+        self.assertEqual(local[0][0], 0)
+        for tensor, expected in zip(local[0][1], batch[:-1]):
+            torch.testing.assert_close(tensor, torch.from_numpy(expected))
+        empty = train._stage_validation([], 0, "cpu", 0, 1, 7)
+        self.assertEqual(empty, ([], 0, 0, 0))

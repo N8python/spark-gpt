@@ -241,6 +241,7 @@ class Attention(nn.Module):
             x, norm.weight, self.qkv_proj.weight, self.q_norm.weight, self.k_norm.weight,
             self.o_proj.weight, cos_table, sin_table, position_ids, cu_seqlens, max_seqlen,
             self.n_heads, self.n_kv_heads, norm.eps, self.q_norm.eps, attn_tiles,
+            torch.is_grad_enabled(),
         )
 
 
@@ -1037,7 +1038,7 @@ def _norm_qkv_dgrad_kernel(G, W, X, RSTD, DH, DX, T, N, K: tl.constexpr,
 @triton.jit
 def _norm_qkv_qk_rope_fwd_kernel(
     X, WT, QKV, RSTD_IN, QW, KW, COS, SIN, POS, QOUT, KOUT, RSTD_QK,
-    T_, N, EPS: tl.constexpr, QK_EPS: tl.constexpr,
+    T_, N, EPS: tl.constexpr, QK_EPS: tl.constexpr, SAVE_QK: tl.constexpr,
     HQ: tl.constexpr, HKV: tl.constexpr, K: tl.constexpr, D: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr,
 ):
@@ -1071,9 +1072,14 @@ def _norm_qkv_qk_rope_fwd_kernel(
         b_ptrs += BLOCK_K * N
     r = tl.rsqrt(ss / K + EPS)
     qkv_bf16 = (acc * r[:, None]).to(tl.bfloat16)
-    tl.store(QKV + rm[:, None] * N + rn[None, :], qkv_bf16, mask=m)
-    if n_tile == 0:
-        tl.store(RSTD_IN + rm, r, mask=t_mask)
+    if SAVE_QK:
+        tl.store(QKV + rm[:, None] * N + rn[None, :], qkv_bf16, mask=m)
+        if n_tile == 0:
+            tl.store(RSTD_IN + rm, r, mask=t_mask)
+    else:
+        # Validation consumes QOUT, KOUT and V only.
+        if n_tile >= HQ + HKV:
+            tl.store(QKV + rm[:, None] * N + rn[None, :], qkv_bf16, mask=m)
     if n_tile < HQ + HKV:
         x1, x2 = tl.split(tl.permute(tl.reshape(qkv_bf16.to(tl.float32), (BLOCK_M, 2, HALF)), (0, 2, 1)))
         rh = tl.arange(0, HALF)
@@ -1096,7 +1102,8 @@ def _norm_qkv_qk_rope_fwd_kernel(
         n2 = x2 * rstd_qk[:, None] * w2[None, :]
         tl.store(out_ptrs, (n1 * cos1 - n2 * sin1).to(tl.bfloat16), mask=m)
         tl.store(out_ptrs + HALF, (n2 * cos2 + n1 * sin2).to(tl.bfloat16), mask=m)
-        tl.store(RSTD_QK + rm * (HQ + HKV) + n_tile, rstd_qk, mask=t_mask)
+        if SAVE_QK:
+            tl.store(RSTD_QK + rm * (HQ + HKV) + n_tile, rstd_qk, mask=t_mask)
 
 
 NORM_QKV_FWD_CFG = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
@@ -1120,7 +1127,7 @@ class _NormQKVAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, norm_w, w_qkv, q_weight, k_weight, w_o, cos_table, sin_table,
                 position_ids, cu_seqlens, max_seqlen, n_heads, n_kv_heads, eps, qk_eps,
-                attn_tiles=None):
+                attn_tiles, save_qk):
         T_, D = x.shape
         N = w_qkv.shape[0]
         head_dim = cos_table.shape[1]
@@ -1135,7 +1142,7 @@ class _NormQKVAttention(torch.autograd.Function):
             cfg = dict(NORM_QKV_QK_ROPE_FWD_CFG, GROUP_M=1 if D >= 1024 else 8)
             _norm_qkv_qk_rope_fwd_kernel[(triton.cdiv(T_, cfg["BLOCK_M"]) * (N // 128),)](
                 x, wp.t().contiguous(), qkv, rstd_in, q_weight, k_weight, cos_table, sin_table,
-                position_ids, q, k, rstd, T_, N, EPS=eps, QK_EPS=qk_eps,
+                position_ids, q, k, rstd, T_, N, EPS=eps, QK_EPS=qk_eps, SAVE_QK=save_qk,
                 HQ=n_heads, HKV=n_kv_heads, K=D, D=128, **cfg)
         else:
             cfg = NORM_QKV_FWD_CFG
@@ -1185,7 +1192,7 @@ class _NormQKVAttention(torch.autograd.Function):
             dx = (dh.float() + p - coef[:, None] * xf).to(x.dtype)
         dwp = (dqkv.t() @ x).float()
         return (dx, (dwp * w_qkv).sum(0), dwp * norm_w, dq_w, dk_w, dwo.float(),
-                None, None, None, None, None, None, None, None, None, None)
+                None, None, None, None, None, None, None, None, None, None, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -2470,17 +2477,22 @@ def _down_dgrad_swiglu_kernel(DY, WD, GU, RSTD, DGU, D: tl.constexpr, I: tl.cons
     tl.store(DGU + off + I, du)
 
 
+def _norm_swiglu_fwd(h, norm_w, w_gu, eps, *, write_gu=True):
+    wp = (w_gu * norm_w).to(torch.bfloat16).unsqueeze(0)
+    offs = torch.full((1,), h.shape[0], device=h.device, dtype=torch.int32)
+    rstd = torch.empty(h.shape[0], device=h.device, dtype=torch.float32)
+    cfg = dict(BLOCK_M=128, num_stages=4) if h.shape[1] >= 1024 else {}
+    gu, out = _swiglu_gemm(h, wp, offs, write_gu=write_gu, rstd=rstd, eps=eps, **cfg)
+    return out, gu, wp, offs, rstd
+
+
 class _NormSwiGLU(torch.autograd.Function):
     """Dense SwiGLU with the RMSNorm gain folded into the gate/up weights.
     When w_down is supplied, include the down projection so its dgrad can
     produce both SwiGLU gradients directly, without materializing dout."""
     @staticmethod
     def forward(ctx, h, norm_w, w_gu, eps, w_down=None):
-        wp = (w_gu * norm_w).to(torch.bfloat16).unsqueeze(0)
-        offs = torch.full((1,), h.shape[0], device=h.device, dtype=torch.int32)
-        rstd = torch.empty(h.shape[0], device=h.device, dtype=torch.float32)
-        cfg = dict(BLOCK_M=128, num_stages=4) if h.shape[1] >= 1024 else {}
-        gu, out = _swiglu_gemm(h, wp, offs, rstd=rstd, eps=eps, **cfg)
+        out, gu, wp, offs, rstd = _norm_swiglu_fwd(h, norm_w, w_gu, eps)
         if w_down is not None:
             wd = w_down.to(torch.bfloat16)
             ctx.save_for_backward(h, norm_w, w_gu, wp, gu, offs, rstd, wd.contiguous(), out)
@@ -2759,6 +2771,11 @@ class Block(nn.Module):
             return y, None, None
         if _use_fused_norm_mlp(self, h):
             norm = self.post_attention_layernorm
+            if not torch.is_grad_enabled():
+                # Skip the 2I gate/up stores when no backward pass follows.
+                out = _norm_swiglu_fwd(h, norm.weight, self.mlp.gate_up_proj.weight,
+                                        norm.eps, write_gu=False)[0]
+                return h + self.mlp.down_proj(out), None, None
             if (h.shape[0] % 64 == 0 and h.shape[1] in (512, 1024)
                     and self.mlp.down_proj.weight.shape[1] % 128 == 0):
                 y = _NormSwiGLU.apply(h, norm.weight, self.mlp.gate_up_proj.weight,
@@ -4386,7 +4403,7 @@ def parse_args() -> argparse.Namespace:
     # validation (off unless --val-path is set; lang_data ships
     # fineweb_10m_val_fixed_seed0.jsonl for exactly this)
     p.add_argument("--val-path", default="",
-                   help="held-out jsonl; rank 0 evaluates every --val-interval-frac "
+                   help="held-out JSONL or cache, read by rank 0. Evaluate every --val-interval-frac "
                         "of training and at the end")
     p.add_argument("--val-tokens", type=int, default=2_000_000,
                    help="loss-token budget for the val set (packed like training)")
@@ -4412,6 +4429,49 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wandb-finish-timeout-seconds", type=float, default=30.0,
                    help="maximum wait for wandb-core after training has completed")
     return p.parse_args()
+
+
+def _stage_validation(val_windows, val_bytes, device, rank, world_size, window):
+    """Shard whole validation windows once. Only rank 0 needs the data file.
+
+    Each rank keeps only its own windows resident. Send the exact input arrays
+    including padding and document boundaries, with no retokenization.
+    """
+    count = len(val_windows)
+    total = sum(w[-1] for w in val_windows)
+    if world_size > 1:
+        meta = torch.tensor([count, total, val_bytes], dtype=torch.long, device=device)
+        dist.broadcast(meta, src=0)
+        count, total, val_bytes = meta.tolist()
+        if not count:
+            return [], 0, 0, 0
+        if rank == 0:
+            lengths = torch.tensor([len(w[3]) for w in val_windows],
+                                   dtype=torch.long, device=device)
+        else:
+            lengths = torch.empty(count, dtype=torch.long, device=device)
+        dist.broadcast(lengths, src=0)
+        cu_sizes = lengths.tolist()
+
+    local = []
+    for i in range(count):
+        owner = i % world_size
+        if rank == 0:
+            ids, tgt, pos, cu, _ = val_windows[i]
+            if owner != 0:
+                data = torch.from_numpy(np.concatenate((ids, tgt, pos, cu))).to(device)
+                dist.send(data, dst=owner)
+                continue
+            inputs = tuple(torch.from_numpy(t).to(device) for t in (ids, tgt, pos, cu))
+        elif rank == owner:
+            data = torch.empty(3 * window + cu_sizes[i], dtype=torch.long, device=device)
+            dist.recv(data, src=0)
+            ids, tgt, pos, cu = data.split([window, window, window, cu_sizes[i]])
+            inputs = (ids, tgt, pos, cu.int())
+        else:
+            continue
+        local.append((i, inputs))
+    return local, count, total, val_bytes
 
 
 def main() -> None:
@@ -4548,7 +4608,7 @@ def main() -> None:
         val_interval_steps=args.val_interval_steps,
     )
 
-    # Held-out validation set (rank 0 only): whole-document packed in file order
+    # Load held-out validation data on rank 0: whole-document packed in file order
     # so the metric is stable across runs.
     val_windows: list = []
     val_bytes = 0
@@ -4603,8 +4663,7 @@ def main() -> None:
     raw_model = model  # for checkpointing
     if distributed:
         # RoPE caches are immutable and deterministically identical on every
-        # rank, so broadcasting them before every forward is unnecessary.  It
-        # is also dangerous for rank-0-only validation (see run_val below).
+        # rank, so broadcasting them before every forward is unnecessary.
         # gradient_as_bucket_view avoids copying all fp32 gradients into DDP
         # buckets every step (saves 202 MB on 50M, 1.76 GB / ~16 ms on 0.6B).
         model = torch.nn.parallel.DistributedDataParallel(
@@ -4764,35 +4823,30 @@ def main() -> None:
         scaled_loss.backward()
         return loss_sum.detach(), real_tokens, global_tokens, router_stats
 
-    # Val windows live on the GPU for the whole run (~1.2 MB each).  Validation
-    # is rank 0 only and MUST bypass the DDP wrapper: otherwise its forward-time
-    # buffer broadcasts collide with rank 1's next training/teardown collective.
-    # Rank 1 safely waits at its next DDP collective while rank 0 evaluates.
-    val_gpu = []
-    for vin_w, vtg_w, vpos, vcu, vreal in val_windows:
-        ids = torch.from_numpy(vin_w).to(device)
-        tgt = torch.from_numpy(vtg_w).to(device)
-        pos_t = torch.from_numpy(vpos).to(device)
-        cu_t = torch.from_numpy(vcu).to(device)
-        torch._dynamo.mark_dynamic(cu_t, 0)
-        val_gpu.append((ids, tgt, pos_t, cu_t, vreal))
-    if val_gpu:
-        print(json.dumps({"event": "val_setup", "val_windows": len(val_gpu),
+    # Keep data loading local to rank 0. Validation bypasses DDP, so an
+    # uneven shard (even an empty one) is safe until the final reduction.
+    val_gpu, n_val, val_tokens, val_bytes = _stage_validation(
+        val_windows, val_bytes, device, rank, world_size, window)
+    val_windows.clear()
+    if n_val and is_main:
+        print(json.dumps({"event": "val_setup", "val_windows": n_val,
                           "val_interval_steps": val_interval}), flush=True)
 
     @torch.no_grad()
     def run_val() -> tuple[float, float]:
-        """(mean loss per target token, bits per UTF-8 byte of the val text): bpb
-        compares runs across tokenizers (every doc's EOS prediction included)."""
+        """Mean loss per real target and bits per UTF-8 byte, including EOS."""
         raw_model.eval()
-        total_loss, total_toks = 0.0, 0
-        for ids, tgt, pos_t, cu_t, real_tokens in val_gpu:
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
-                loss = raw_model(ids, pos_t, cu_t, global_max_seqlen, targets=tgt)
-            total_loss += loss.float().item()
-            total_toks += real_tokens
+        losses = torch.zeros(n_val, device=device, dtype=torch.float32)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            for i, (ids, tgt, pos, cu) in val_gpu:
+                losses[i] = raw_model(ids, pos, cu, global_max_seqlen, targets=tgt)
         raw_model.train()
-        return total_loss / max(1, total_toks), total_loss / math.log(2) / max(1, val_bytes)
+        # Exactly one contributor per slot. Keep the original summation
+        # order and sync once per validation instead of once per window.
+        if distributed:
+            dist.all_reduce(losses)
+        total_loss = sum(losses.tolist())
+        return total_loss / max(1, val_tokens), total_loss / math.log(2) / max(1, val_bytes)
 
     # ---- resume ----
     # The packed-batch schedule is deterministic (data_seed + fingerprint below), so a
@@ -5003,7 +5057,7 @@ def main() -> None:
             last_log_global_tokens = global_total_tokens
             last_log_compute_tokens = global_compute_tokens
 
-        if val_gpu and (step % val_interval == 0 or step == steps_total):
+        if n_val and (step % val_interval == 0 or step == steps_total):
             validation_started_at = time.perf_counter()
             v_loss, v_bpb = run_val()
             validation_finished_at = time.perf_counter()
@@ -5018,12 +5072,13 @@ def main() -> None:
                         elapsed_at_validation - cumulative_validation_seconds,
                     "validation_seconds": validation_seconds,
                     "cumulative_validation_seconds": cumulative_validation_seconds}
-            print(json.dumps(vrec), flush=True)
-            metrics_file.write(json.dumps(vrec) + "\n")
-            metrics_file.flush()
-            if wandb_run is not None:
-                wandb_run.log({"val/loss": v_loss, "val/bpb": v_bpb, "train/step": step,
-                               "train/tokens": global_total_tokens})
+            if is_main:
+                print(json.dumps(vrec), flush=True)
+                metrics_file.write(json.dumps(vrec) + "\n")
+                metrics_file.flush()
+                if wandb_run is not None:
+                    wandb_run.log({"val/loss": v_loss, "val/bpb": v_bpb, "train/step": step,
+                                   "train/tokens": global_total_tokens})
 
         if args.save_every and step % args.save_every == 0:
             save_resumable(step)  # every rank, to its own disk
