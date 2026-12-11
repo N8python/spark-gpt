@@ -392,31 +392,47 @@ TRITON_ATTENTION = True  # --no-triton-attention falls back to flash-attn varlen
 
 
 @triton.jit
-def _attn_fwd_kernel(Q, K, V, O, LSE, CU, stride_v, v_col, SM_SCALE: tl.constexpr,
+def _query_tile(TSEQ, TBLK, PACK: tl.constexpr):
+    tile = tl.program_id(0)
+    group = tl.program_id(1)
+    if TSEQ is None:
+        return tile, group, tl.program_id(2)
+    else:
+        # Metadata always describes 128-token tiles. A pair of query
+        # heads uses two consecutive 64-token pieces of that tile.
+        mb = tl.load(TBLK + tile) * PACK + group % PACK
+        return mb, group // PACK, tl.load(TSEQ + tile)
+
+
+@triton.jit
+def _attn_fwd_kernel(Q, K, V, O, LSE, CU, TSEQ, TBLK, stride_v, v_col,
+                     SM_SCALE: tl.constexpr,
                      HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr,
                      BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    """One (query block, segment, query head) of block-diagonal causal attention:
-    online softmax over the segment's keys up to the block's last row. GQA reads
+    """Compute one query block for a segment and query head group.
+    Use online softmax up to the block's last row. GQA reads
     kv head h // (HQ // HKV). Writes O and the row log-sum-exp in base 2."""
-    mb = tl.program_id(0)
-    h = tl.program_id(1)
-    seq = tl.program_id(2)
+    # Share one key/value tile across 64 tokens x two heads or 128 x one.
+    PACK: tl.constexpr = 2 if HQ == 2 * HKV else 1
+    mb, group, seq = _query_tile(TSEQ, TBLK, PACK)
     start = tl.load(CU + seq)
     end = tl.load(CU + seq + 1)
-    q_lo = start + mb * BLOCK_M
+    q_lo = start + mb * (BLOCK_M // PACK)
     if q_lo >= end:
         return
-    hk = h // (HQ // HKV)
-    rm = q_lo + tl.arange(0, BLOCK_M)
+    hk = group * PACK // (HQ // HKV)
+    row = tl.arange(0, BLOCK_M)
+    rm = q_lo + row // PACK
+    h = group * PACK + row % PACK
     rd = tl.arange(0, D)
     rn0 = tl.arange(0, BLOCK_N)
     qmask = rm < end
-    q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    q = tl.load(Q + rm[:, None] * (HQ * D) + h[:, None] * D + rd[None, :], mask=qmask[:, None], other=0.0)
     m_i = tl.full((BLOCK_M,), float("-inf"), tl.float32)
     l_i = tl.zeros((BLOCK_M,), tl.float32)
     acc = tl.zeros((BLOCK_M, D), tl.float32)
     qk_scale = SM_SCALE * 1.4426950408889634
-    for n0 in range(start, tl.minimum(q_lo + BLOCK_M, end), BLOCK_N):
+    for n0 in range(start, tl.minimum(q_lo + BLOCK_M // PACK, end), BLOCK_N):
         rn = n0 + rn0
         kmask = rn < end
         k = tl.load(K + rn[None, :] * (HKV * D) + hk * D + rd[:, None], mask=kmask[None, :], other=0.0)
@@ -430,7 +446,7 @@ def _attn_fwd_kernel(Q, K, V, O, LSE, CU, stride_v, v_col, SM_SCALE: tl.constexp
                     other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
         m_i = m_new
-    tl.store(O + rm[:, None] * (HQ * D) + h * D + rd[None, :], (acc / l_i[:, None]).to(tl.bfloat16),
+    tl.store(O + rm[:, None] * (HQ * D) + h[:, None] * D + rd[None, :], (acc / l_i[:, None]).to(tl.bfloat16),
              mask=qmask[:, None])
     tl.store(LSE + rm * HQ + h, m_i + tl.log2(l_i), mask=qmask)
 
@@ -478,7 +494,8 @@ def _qk_norm_rope_bwd_tile(g1, g2, X, x_stride, x_col, RSTD, r_stride, r_col, W,
 
 
 @triton.jit
-def _attn_bwd_dkdv_kernel(Q, K, V, DO, LSE, DELTA, DK, CU, stride_v, v_col, stride_dk, dk_col,
+def _attn_bwd_dkdv_kernel(Q, K, V, DO, LSE, DELTA, DK, CU, TSEQ, TBLK, stride_v, v_col,
+                          stride_dk, dk_col,
                           dv_col, X, RSTD, KW, COS, SIN, POS, DWK, RS, n_seq,
                           SM_SCALE: tl.constexpr, HQ: tl.constexpr, HKV: tl.constexpr,
                           D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
@@ -492,12 +509,18 @@ def _attn_bwd_dkdv_kernel(Q, K, V, DO, LSE, DELTA, DK, CU, stride_v, v_col, stri
     applies the RoPE + k-norm backward and writes d(pre-norm k) at dk_col of dqkv,
     plus this program's k-norm weight-gradient partial into DWK."""
     HALF: tl.constexpr = D // 2
-    nb = tl.program_id(0)
-    seq = tl.program_id(1)
-    hk = tl.program_id(2)
     rh = tl.arange(0, HALF)
-    if FUSE_QK:
+    if TSEQ is None:
+        nb = tl.program_id(0)
+        seq = tl.program_id(1)
+        hk = tl.program_id(2)
         pidx = (nb * n_seq + seq) * HKV + hk
+    else:
+        tid = tl.program_id(0)
+        seq = tl.load(TSEQ + tid)
+        nb = tl.load(TBLK + tid)
+        hk = tl.program_id(1)
+        pidx = tid * HKV + hk
     start = tl.load(CU + seq)
     end = tl.load(CU + seq + 1)
     k_lo = start + nb * BLOCK_N
@@ -549,45 +572,50 @@ def _attn_bwd_dkdv_kernel(Q, K, V, DO, LSE, DELTA, DK, CU, stride_v, v_col, stri
 
 
 @triton.jit
-def _attn_bwd_dq_kernel(Q, K, V, O, DO, LSE, DELTA, DQ, CU, stride_v, v_col,
+def _attn_bwd_dq_kernel(Q, K, V, O, DO, LSE, DELTA, DQ, CU, TSEQ, TBLK, stride_v, v_col,
                         X, RSTD, QW, COS, SIN, POS, DWQ, RS, n_seq, SM_SCALE: tl.constexpr,
                         HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr,
                         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSE_QK: tl.constexpr,
                         SCALE_ROWS: tl.constexpr):
-    """dQ for one (query block, segment, query head), accumulated as its two
+    """dQ for one (query block, segment, query head group), accumulated as its two
     rotate-half halves: no fp32 accumulator buffer, no atomics, no conversion pass.
     Runs before the dK/dV kernel and computes delta = rowsum(dO * O) itself (it
     loads the dO tile anyway), storing it to DELTA for that kernel. With FUSE_QK the epilogue applies the RoPE + q-norm backward and writes
     d(pre-norm q) into dqkv (DQ = dqkv base) plus a q-norm weight-gradient partial."""
     HALF: tl.constexpr = D // 2
-    mb = tl.program_id(0)
-    h = tl.program_id(1)
-    seq = tl.program_id(2)
+    # Share one key/value tile across 64 tokens x two heads or 128 x one.
+    PACK: tl.constexpr = 2 if HQ == 2 * HKV else 1
+    mb, group, seq = _query_tile(TSEQ, TBLK, PACK)
     rh = tl.arange(0, HALF)
     if FUSE_QK:
-        pidx = (mb * n_seq + seq) * HQ + h
+        if TSEQ is None:
+            pidx = (mb * n_seq + seq) * (HQ // PACK) + group
+        else:
+            pidx = tl.program_id(0) * HQ + tl.program_id(1)
     start = tl.load(CU + seq)
     end = tl.load(CU + seq + 1)
-    q_lo = start + mb * BLOCK_M
+    q_lo = start + mb * (BLOCK_M // PACK)
     if q_lo >= end:
         if FUSE_QK:
             tl.store(DWQ + pidx * D + rh, tl.zeros((HALF,), tl.float32))
             tl.store(DWQ + pidx * D + HALF + rh, tl.zeros((HALF,), tl.float32))
         return
-    hk = h // (HQ // HKV)
-    rm = q_lo + tl.arange(0, BLOCK_M)
+    hk = group * PACK // (HQ // HKV)
+    row = tl.arange(0, BLOCK_M)
+    rm = q_lo + row // PACK
+    h = group * PACK + row % PACK
     rd = tl.arange(0, D)
     rn0 = tl.arange(0, BLOCK_N)
     qmask = rm < end
-    q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
-    do = tl.load(DO + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    q = tl.load(Q + rm[:, None] * (HQ * D) + h[:, None] * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    do = tl.load(DO + rm[:, None] * (HQ * D) + h[:, None] * D + rd[None, :], mask=qmask[:, None], other=0.0)
     lse = tl.load(LSE + rm * HQ + h, mask=qmask, other=0.0)
-    o = tl.load(O + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
+    o = tl.load(O + rm[:, None] * (HQ * D) + h[:, None] * D + rd[None, :], mask=qmask[:, None], other=0.0)
     dl = tl.sum(o.to(tl.float32) * do.to(tl.float32), 1)
     tl.store(DELTA + rm * HQ + h, dl, mask=qmask)
     dq = tl.zeros((BLOCK_M, D), tl.float32)
     qk_scale = SM_SCALE * 1.4426950408889634
-    for n0 in range(start, tl.minimum(q_lo + BLOCK_M, end), BLOCK_N):
+    for n0 in range(start, tl.minimum(q_lo + BLOCK_M // PACK, end), BLOCK_N):
         rn = n0 + rn0
         kmask = rn < end
         k = tl.load(K + rn[:, None] * (HKV * D) + hk * D + rd[None, :], mask=kmask[:, None], other=0.0)
@@ -601,167 +629,13 @@ def _attn_bwd_dq_kernel(Q, K, V, O, DO, LSE, DELTA, DQ, CU, stride_v, v_col,
     if FUSE_QK:  # split once, in the epilogue, into the rotate-half halves
         g1, g2 = tl.split(tl.permute(tl.reshape(dqb.to(tl.float32), (BLOCK_M, 2, HALF)), (0, 2, 1)))
         p1, p2 = _qk_norm_rope_bwd_tile(
-            g1, g2, X, (HQ + 2 * HKV) * D, h * D,
+            g1, g2, X, (HQ + 2 * HKV) * D, h[:, None] * D,
             RSTD, HQ + HKV, h, QW, COS, SIN, POS, rm, qmask,
-            DQ, (HQ + 2 * HKV) * D, h * D, RS, HALF=HALF, D=D, SCALE_ROWS=SCALE_ROWS)
+            DQ, (HQ + 2 * HKV) * D, h[:, None] * D, RS, HALF=HALF, D=D, SCALE_ROWS=SCALE_ROWS)
         tl.store(DWQ + pidx * D + rh, p1)
         tl.store(DWQ + pidx * D + HALF + rh, p2)
     else:
-        tl.store(DQ + rm[:, None] * (HQ * D) + h * D + rd[None, :], dqb, mask=qmask[:, None])
-
-
-@triton.jit
-def _attn_fwd_packed_kernel(Q, K, V, O, LSE, CU, TSEQ, TBLK, stride_v, v_col,
-                            SM_SCALE: tl.constexpr, HQ: tl.constexpr, HKV: tl.constexpr,
-                            D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    """Single-loop packed active-tile variant of _attn_fwd_kernel: eliminates
-    empty CTAs when max_seqlen >> mean doc length (e.g. BPE-32k)."""
-    tid = tl.program_id(0)
-    h = tl.program_id(1)
-    seq = tl.load(TSEQ + tid)
-    mb = tl.load(TBLK + tid)
-    start = tl.load(CU + seq)
-    end = tl.load(CU + seq + 1)
-    q_lo = start + mb * BLOCK_M
-    hk = h // (HQ // HKV)
-    rm = q_lo + tl.arange(0, BLOCK_M)
-    rd = tl.arange(0, D)
-    rn0 = tl.arange(0, BLOCK_N)
-    qmask = rm < end
-    q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
-    m_i = tl.full((BLOCK_M,), float("-inf"), tl.float32)
-    l_i = tl.zeros((BLOCK_M,), tl.float32)
-    acc = tl.zeros((BLOCK_M, D), tl.float32)
-    qk_scale = SM_SCALE * 1.4426950408889634
-    for n0 in range(start, tl.minimum(q_lo + BLOCK_M, end), BLOCK_N):
-        rn = n0 + rn0
-        kmask = rn < end
-        k = tl.load(K + rn[None, :] * (HKV * D) + hk * D + rd[:, None], mask=kmask[None, :], other=0.0)
-        s = tl.dot(q, k) * qk_scale
-        s = tl.where((rm[:, None] >= rn[None, :]) & kmask[None, :], s, float("-inf"))
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        alpha = tl.exp2(m_i - m_new)
-        p = tl.exp2(s - m_new[:, None])
-        l_i = l_i * alpha + tl.sum(p, 1)
-        v = tl.load(V + v_col + rn[:, None] * stride_v + hk * D + rd[None, :], mask=kmask[:, None],
-                    other=0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
-        m_i = m_new
-    tl.store(O + rm[:, None] * (HQ * D) + h * D + rd[None, :], (acc / l_i[:, None]).to(tl.bfloat16),
-             mask=qmask[:, None])
-    tl.store(LSE + rm * HQ + h, m_i + tl.log2(l_i), mask=qmask)
-
-
-@triton.jit
-def _attn_bwd_dkdv_packed_kernel(Q, K, V, DO, LSE, DELTA, DK, CU, TSEQ, TBLK, stride_v, v_col,
-                                 stride_dk, dk_col, dv_col, X, RSTD, KW, COS, SIN, POS, DWK, RS,
-                                 SM_SCALE: tl.constexpr, HQ: tl.constexpr, HKV: tl.constexpr,
-                                 D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                                 FUSE_QK: tl.constexpr, SCALE_ROWS: tl.constexpr):
-    """Packed active-tile variant of _attn_bwd_dkdv_kernel (no empty CTAs / DWK zero-writes)."""
-    HALF: tl.constexpr = D // 2
-    tid = tl.program_id(0)
-    hk = tl.program_id(1)
-    rh = tl.arange(0, HALF)
-    pidx = tid * HKV + hk
-    seq = tl.load(TSEQ + tid)
-    nb = tl.load(TBLK + tid)
-    start = tl.load(CU + seq)
-    end = tl.load(CU + seq + 1)
-    k_lo = start + nb * BLOCK_N
-    rn = k_lo + tl.arange(0, BLOCK_N)
-    rd = tl.arange(0, D)
-    rm0 = tl.arange(0, BLOCK_M)
-    kmask = rn < end
-    k = tl.load(K + rn[:, None] * (HKV * D) + hk * D + rd[None, :], mask=kmask[:, None], other=0.0)
-    v = tl.load(V + v_col + rn[:, None] * stride_v + hk * D + rd[None, :], mask=kmask[:, None], other=0.0)
-    dk = tl.zeros((BLOCK_N, D), tl.float32)
-    dv = tl.zeros((BLOCK_N, D), tl.float32)
-    qk_scale = SM_SCALE * 1.4426950408889634
-    G: tl.constexpr = HQ // HKV
-    m_start = start + ((k_lo - start) // BLOCK_M) * BLOCK_M
-    for g in tl.static_range(G):
-        h = hk * G + g
-        for m0 in range(m_start, end, BLOCK_M):
-            rm = m0 + rm0
-            qmask = rm < end
-            q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
-            do = tl.load(DO + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
-            lse = tl.load(LSE + rm * HQ + h, mask=qmask, other=0.0)
-            dl = tl.load(DELTA + rm * HQ + h, mask=qmask, other=0.0)
-            pt = tl.exp2(tl.dot(k, tl.trans(q)) * qk_scale - lse[None, :])
-            pt = tl.where((rm[None, :] >= rn[:, None]) & qmask[None, :], pt, 0.0)
-            dv = tl.dot(pt.to(tl.bfloat16), do, dv)
-            dst = pt * (tl.dot(v, tl.trans(do)) - dl[None, :])
-            dk = tl.dot(dst.to(tl.bfloat16), q, dk)
-    dkb = (dk * SM_SCALE).to(tl.bfloat16)
-    if FUSE_QK:
-        g1, g2 = tl.split(tl.permute(tl.reshape(dkb.to(tl.float32), (BLOCK_N, 2, HALF)), (0, 2, 1)))
-        p1, p2 = _qk_norm_rope_bwd_tile(
-            g1, g2, X, (HQ + 2 * HKV) * D, (HQ + hk) * D,
-            RSTD, HQ + HKV, HQ + hk, KW, COS, SIN, POS, rn, kmask,
-            DK, stride_dk, dk_col + hk * D, RS, HALF=HALF, D=D, SCALE_ROWS=SCALE_ROWS)
-        tl.store(DWK + pidx * D + rh, p1)
-        tl.store(DWK + pidx * D + HALF + rh, p2)
-    else:
-        tl.store(DK + dk_col + rn[:, None] * stride_dk + hk * D + rd[None, :], dkb, mask=kmask[:, None])
-    if SCALE_ROWS:
-        dv = dv * tl.load(RS + rn, mask=kmask, other=0.0)[:, None]
-    tl.store(DK + dv_col + rn[:, None] * stride_dk + hk * D + rd[None, :], dv.to(tl.bfloat16),
-             mask=kmask[:, None])
-
-
-@triton.jit
-def _attn_bwd_dq_packed_kernel(Q, K, V, O, DO, LSE, DELTA, DQ, CU, TSEQ, TBLK, stride_v, v_col,
-                               X, RSTD, QW, COS, SIN, POS, DWQ, RS, SM_SCALE: tl.constexpr,
-                               HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr,
-                               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSE_QK: tl.constexpr,
-                               SCALE_ROWS: tl.constexpr):
-    """Packed active-tile variant of _attn_bwd_dq_kernel (no empty CTAs / DWQ zero-writes)."""
-    HALF: tl.constexpr = D // 2
-    tid = tl.program_id(0)
-    h = tl.program_id(1)
-    rh = tl.arange(0, HALF)
-    pidx = tid * HQ + h
-    seq = tl.load(TSEQ + tid)
-    mb = tl.load(TBLK + tid)
-    start = tl.load(CU + seq)
-    end = tl.load(CU + seq + 1)
-    q_lo = start + mb * BLOCK_M
-    hk = h // (HQ // HKV)
-    rm = q_lo + tl.arange(0, BLOCK_M)
-    rd = tl.arange(0, D)
-    rn0 = tl.arange(0, BLOCK_N)
-    qmask = rm < end
-    q = tl.load(Q + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
-    do = tl.load(DO + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
-    lse = tl.load(LSE + rm * HQ + h, mask=qmask, other=0.0)
-    o = tl.load(O + rm[:, None] * (HQ * D) + h * D + rd[None, :], mask=qmask[:, None], other=0.0)
-    dl = tl.sum(o.to(tl.float32) * do.to(tl.float32), 1)
-    tl.store(DELTA + rm * HQ + h, dl, mask=qmask)
-    dq = tl.zeros((BLOCK_M, D), tl.float32)
-    qk_scale = SM_SCALE * 1.4426950408889634
-    for n0 in range(start, tl.minimum(q_lo + BLOCK_M, end), BLOCK_N):
-        rn = n0 + rn0
-        kmask = rn < end
-        k = tl.load(K + rn[:, None] * (HKV * D) + hk * D + rd[None, :], mask=kmask[:, None], other=0.0)
-        v = tl.load(V + v_col + rn[:, None] * stride_v + hk * D + rd[None, :], mask=kmask[:, None],
-                    other=0.0)
-        p = tl.exp2(tl.dot(q, tl.trans(k)) * qk_scale - lse[:, None])
-        p = tl.where((rm[:, None] >= rn[None, :]) & kmask[None, :], p, 0.0)
-        ds = p * (tl.dot(do, tl.trans(v)) - dl[:, None])
-        dq = tl.dot(ds.to(tl.bfloat16), k, dq)
-    dqb = (dq * SM_SCALE).to(tl.bfloat16)
-    if FUSE_QK:
-        g1, g2 = tl.split(tl.permute(tl.reshape(dqb.to(tl.float32), (BLOCK_M, 2, HALF)), (0, 2, 1)))
-        p1, p2 = _qk_norm_rope_bwd_tile(
-            g1, g2, X, (HQ + 2 * HKV) * D, h * D,
-            RSTD, HQ + HKV, h, QW, COS, SIN, POS, rm, qmask,
-            DQ, (HQ + 2 * HKV) * D, h * D, RS, HALF=HALF, D=D, SCALE_ROWS=SCALE_ROWS)
-        tl.store(DWQ + pidx * D + rh, p1)
-        tl.store(DWQ + pidx * D + HALF + rh, p2)
-    else:
-        tl.store(DQ + rm[:, None] * (HQ * D) + h * D + rd[None, :], dqb, mask=qmask[:, None])
+        tl.store(DQ + rm[:, None] * (HQ * D) + h[:, None] * D + rd[None, :], dqb, mask=qmask[:, None])
 
 
 def _build_attention_tiles_np(cu: np.ndarray, block_size: int = 128) -> tuple[np.ndarray, np.ndarray]:
@@ -786,16 +660,15 @@ def _triton_attention_fwd(q, k, v_src, v_col, cu_seqlens, max_seqlen, scale, att
     lse = torch.empty(total, n_heads, device=q.device, dtype=torch.float32)
     if attn_tiles is not None:
         tseq, tblk = attn_tiles
-        _attn_fwd_packed_kernel[(tseq.shape[0], n_heads)](
-            q, k, v_src, out, lse, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
-            SM_SCALE=scale, HQ=n_heads, HKV=k.shape[1], D=head_dim,
-            BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
+        grid = (tseq.shape[0], n_heads)
     else:
-        # Adjacent GQA query heads reuse the same document's K/V tiles.
-        # Use this order in dQ too, keeping the reduction indices unchanged.
-        _attn_fwd_kernel[(triton.cdiv(max_seqlen, 128), n_heads, cu_seqlens.shape[0] - 1)](
-            q, k, v_src, out, lse, cu_seqlens, v_src.stride(0), v_col, SM_SCALE=scale, HQ=n_heads,
-            HKV=k.shape[1], D=head_dim, BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
+        tseq = tblk = None
+        pack = 2 if n_heads == 2 * k.shape[1] else 1
+        grid = (triton.cdiv(max_seqlen, 128 // pack), n_heads // pack, cu_seqlens.shape[0] - 1)
+    _attn_fwd_kernel[grid](
+        q, k, v_src, out, lse, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
+        SM_SCALE=scale, HQ=n_heads, HKV=k.shape[1], D=head_dim,
+        BLOCK_M=128, BLOCK_N=64, num_warps=8, num_stages=3)
     return out, lse
 
 
@@ -814,17 +687,19 @@ def _triton_attention_bwd(dout, q, k, v_src, v_col, out, lse, cu_seqlens, max_se
     dev = q.device
     delta = torch.empty(total, n_heads, device=dev, dtype=torch.float32)
     fuse = qk_norm is not None
-    packed = attn_tiles is not None
-    if packed:
+    if attn_tiles is not None:
         tseq, tblk = attn_tiles
         n_tiles = tseq.shape[0]
+        grid_kv, grid_q = (n_tiles, n_kv), (n_tiles, n_heads)
         dwk_rows = n_tiles * n_kv
         dwq_rows = n_tiles * n_heads
     else:
+        tseq = tblk = None
         grid_kv = (triton.cdiv(max_seqlen, 128), n_seq, n_kv)
-        grid_q = (triton.cdiv(max_seqlen, 128), n_heads, n_seq)
+        pack = 2 if n_heads == 2 * n_kv else 1
+        grid_q = (triton.cdiv(max_seqlen, 128 // pack), n_heads // pack, n_seq)
         dwk_rows = grid_kv[0] * n_seq * n_kv
-        dwq_rows = grid_q[0] * n_seq * n_heads
+        dwq_rows = grid_q[0] * n_seq * grid_q[1]
     if fuse:
         qkv, rstd, q_w, k_w, cos_table, sin_table, position_ids = qk_norm
         dwk = torch.empty(dwk_rows, head_dim, device=dev, dtype=torch.float32)
@@ -839,29 +714,17 @@ def _triton_attention_bwd(dout, q, k, v_src, v_col, out, lse, cu_seqlens, max_se
         assert dk is None, "the unfused path returns dk in dv_dst's columns [0, Hkv*D)"
         assert row_scale is None
     rs = q if row_scale is None else row_scale
-    if packed:
-        _attn_bwd_dq_packed_kernel[(n_tiles, n_heads)](
-            q, k, v_src, out, dout, lse, delta, dq, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
-            qkv, rstd, q_w, cos_table, sin_table, position_ids, dwq, rs, SM_SCALE=scale,
-            HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=128, BLOCK_N=32, FUSE_QK=fuse,
-            SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=3)
-        _attn_bwd_dkdv_packed_kernel[(n_tiles, n_kv)](
-            q, k, v_src, dout, lse, delta, dv_dst, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
-            dv_dst.stride(0), dk_col, dv_col, qkv, rstd, k_w, cos_table, sin_table, position_ids,
-            dwk, rs, SM_SCALE=scale, HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=64, BLOCK_N=128,
-            FUSE_QK=fuse, SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=2)
-    else:
-        _attn_bwd_dq_kernel[grid_q](  # also writes delta, read by the dK/dV kernel
-            q, k, v_src, out, dout, lse, delta, dq, cu_seqlens, v_src.stride(0), v_col,
-            qkv, rstd, q_w, cos_table, sin_table, position_ids, dwq, rs, n_seq, SM_SCALE=scale,
-            HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=128, BLOCK_N=32, FUSE_QK=fuse,
-            SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=3)
-        _attn_bwd_dkdv_kernel[grid_kv](
-            q, k, v_src, dout, lse, delta, dv_dst, cu_seqlens, v_src.stride(0), v_col,
-            dv_dst.stride(0), dk_col, dv_col, qkv, rstd, k_w, cos_table, sin_table, position_ids,
-            dwk, rs, n_seq,
-            SM_SCALE=scale, HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=64, BLOCK_N=128,
-            FUSE_QK=fuse, SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=2)
+    _attn_bwd_dq_kernel[grid_q](  # also writes delta, read by the dK/dV kernel
+        q, k, v_src, out, dout, lse, delta, dq, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
+        qkv, rstd, q_w, cos_table, sin_table, position_ids, dwq, rs, n_seq, SM_SCALE=scale,
+        HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=128, BLOCK_N=32, FUSE_QK=fuse,
+        SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=3)
+    _attn_bwd_dkdv_kernel[grid_kv](
+        q, k, v_src, dout, lse, delta, dv_dst, cu_seqlens, tseq, tblk, v_src.stride(0), v_col,
+        dv_dst.stride(0), dk_col, dv_col, qkv, rstd, k_w, cos_table, sin_table, position_ids,
+        dwk, rs, n_seq,
+        SM_SCALE=scale, HQ=n_heads, HKV=n_kv, D=head_dim, BLOCK_M=64, BLOCK_N=128,
+        FUSE_QK=fuse, SCALE_ROWS=row_scale is not None, num_warps=8, num_stages=2)
     if fuse:
         return dwq.sum(0), dwk.sum(0)
     return dq
