@@ -1837,8 +1837,8 @@ def _fp8_moe_dgrad_kernel(DGU8, W8T, OFFS, SC, WS, OUT, N, K,
 
 
 @triton.jit
-def _fp8_moe_wgrad_kernel(A, B, TOK, OFFS, ORDER, OUT, SA, SB, MA, NB,
-                          BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+def _routed_gate_wgrad_kernel(A, B, TOK, OFFS, ORDER, OUT, SA, SB, MA, NB,
+                              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
     """A is in expert order and B is in token order. Gather the rows of B
     inside the reduction. Run experts largest first to limit the tail."""
     pid = tl.program_id(0)
@@ -1851,7 +1851,6 @@ def _fp8_moe_wgrad_kernel(A, B, TOK, OFFS, ORDER, OUT, SA, SB, MA, NB,
     if expert > 0:
         row_start = tl.load(OFFS + expert - 1)
     row_end = tl.load(OFFS + expert)
-    qa = tl.load(SA)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     # start on a BLOCK_K boundary (masking the previous expert's rows) so the loads
     # stay provably aligned
@@ -1861,7 +1860,9 @@ def _fp8_moe_wgrad_kernel(A, B, TOK, OFFS, ORDER, OUT, SA, SB, MA, NB,
         token = tl.load(TOK + r0 + rk, mask=kmask, other=0).to(tl.int32)
         b = tl.load(B + token[:, None] * NB + rn[None, :], mask=kmask[:, None], other=0.0)
         acc = tl.dot(a, b, acc)
-    tl.store(OUT + expert * (MA * NB) + rm[:, None] * NB + rn[None, :], acc / (qa * tl.load(SB)))
+    if SA is not None:
+        acc = acc / (tl.load(SA) * tl.load(SB))
+    tl.store(OUT + expert * (MA * NB) + rm[:, None] * NB + rn[None, :], acc)
 
 
 @triton.jit
@@ -1972,7 +1973,7 @@ class _FP8Experts(torch.autograd.Function):
         counts = torch.diff(offsets, prepend=offsets.new_zeros(1))
         order = torch.argsort(counts, descending=True).to(torch.int32)  # largest expert first
         dw_gu = torch.empty(E, 2 * I, D, device=dev, dtype=torch.float32)
-        _fp8_moe_wgrad_kernel[((I // bn) * (D // 128), E)](
+        _routed_gate_wgrad_kernel[((I // bn) * (D // 128), E)](
             dgu8, x8, token_index, offsets, order, dw_gu, scale[3:], scale[0:], 2 * I, D,
             BLOCK_M=2 * bn, BLOCK_N=128, BLOCK_K=64, num_warps=4, num_stages=3)
         dw_d = torch.zeros(E, D, I, device=dev, dtype=torch.float32)
@@ -2668,13 +2669,15 @@ class _CombineTopK(torch.autograd.Function):
 
 
 @triton.jit
-def _routed_dgrad_kernel(DY, W, H, OFFS, TOK, P, DH, DP,
+def _routed_dgrad_kernel(DY, W, H, X, WGU, OFFS, TOK, P, DH, DP,
                          E: tl.constexpr, D: tl.constexpr, I: tl.constexpr,
                          BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     """Form the unweighted hidden derivative first. For a routed row
     y = p * (h @ W.T), dp = dot(dy, h @ W.T) = dot(dy @ W, h).
     Reduce across features in fp32 before applying p to dh and rounding.
-    No saved expert outputs or (tokens * top_k, D) gradient are needed."""
+    With WGU, also recompute the two preactivations and write d_gate_up
+    directly. This removes the full gate/up buffer from each layer and
+    avoids reading the saved hidden state to form dp."""
     found, expert, start, count, m, n = _expert_tile(OFFS, tl.program_id(0), I, E, BM, BN, 8)
     if not found:
         return
@@ -2684,16 +2687,37 @@ def _routed_dgrad_kernel(DY, W, H, OFFS, TOK, P, DH, DP,
     mask = rid < count
     token = tl.load(TOK + row, mask=mask, other=0).to(tl.int32)
     k = tl.arange(0, BK)
-    a = tl.zeros((BM, BN), dtype=tl.float32)
-    for k0 in range(0, D, BK):
-        dy = tl.load(DY + token[:, None] * D + (k + k0)[None, :], mask=mask[:, None], other=0.0)
-        w = tl.load(W + expert * D * I + (k + k0)[:, None] * I + col[None, :])
-        a = tl.dot(dy.to(tl.bfloat16), w, a)
-    h = tl.load(H + row[:, None] * I + col[None, :], mask=mask[:, None], other=0.0)
     p = tl.load(P + row, mask=mask, other=0.0)
+    a = tl.zeros((BM, BN), dtype=tl.float32)
+    if WGU is not None:
+        gate = tl.zeros((BM, BN), dtype=tl.float32)
+        up = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, D, BK):
+        offset = token[:, None] * D + (k + k0)[None, :]
+        dy = tl.load(DY + offset, mask=mask[:, None], other=0.0)
+        w = tl.load(W + expert * D * I + (k + k0)[:, None] * I + col[None, :])
+        if WGU is not None:
+            x = tl.load(X + offset, mask=mask[:, None], other=0.0)
+            ptr = WGU + expert * D * (2 * I) + col[None, :] * D + (k + k0)[:, None]
+            gate = tl.dot(x, tl.load(ptr), gate)
+            up = tl.dot(x, tl.load(ptr + I * D), up)
+        a = tl.dot(dy.to(tl.bfloat16), w, a)
+    if WGU is not None:
+        g = gate.to(tl.bfloat16).to(tl.float32)
+        u = up.to(tl.bfloat16).to(tl.float32)
+        h = (g * tl.sigmoid(g) * u).to(tl.bfloat16)
+    else:
+        h = tl.load(H + row[:, None] * I + col[None, :], mask=mask[:, None], other=0.0)
     dp = tl.sum(a * h.to(tl.float32), 1)
     tl.store(DP + row * (I // BN) + n, dp, mask=mask)
-    tl.store(DH + row[:, None] * I + col[None, :], a * p[:, None], mask=mask[:, None])
+    dh = (a * p[:, None]).to(tl.bfloat16)
+    if WGU is not None:
+        dg, du = _swiglu_tiles(g, u, dh.to(tl.float32))
+        out = DH + row[:, None] * (2 * I) + col[None, :]
+        tl.store(out, dg, mask=mask[:, None])
+        tl.store(out + I, du, mask=mask[:, None])
+    else:
+        tl.store(DH + row[:, None] * I + col[None, :], dh, mask=mask[:, None])
 
 
 @triton.jit
@@ -2732,8 +2756,11 @@ class _RoutedExperts(torch.autograd.Function):
     def forward(ctx, x, gate_up, down, offsets, weights, inverse, tokens, top_k, counts,
                 save_activations):
         width = 32 if down.shape[2] % 64 else 64
-        gu, h = _swiglu_gemm(x, gate_up, offsets, token_index=tokens, write_gu=save_activations,
-                             BLOCK_N=width)
+        # For narrow models, recomputing from the gathered input inside
+        # the down backward saves more traffic than it costs in extra MMAs.
+        recompute = x.shape[1] <= 512 and x.shape[1] % 128 == 0 and gate_up.is_contiguous()
+        gu, h = _swiglu_gemm(x, gate_up, offsets, token_index=tokens, BLOCK_N=width,
+                             write_gu=save_activations and not recompute)
         y = _grouped_gemm(h, down, offsets)
         if save_activations:
             ctx.save_for_backward(x, gate_up, down, gu, h, offsets, weights, inverse, tokens, counts)
@@ -2749,21 +2776,32 @@ class _RoutedExperts(torch.autograd.Function):
         # Run the longest reductions first to avoid a long tail with a hot expert.
         order = torch.argsort(counts, descending=True).to(torch.int32)
         bn = 128 if I % 128 == 0 else (64 if I % 64 == 0 else 32)
-        bm, bk = 64, 64
-        dh = torch.empty_like(h)
-        dp = torch.empty((R, I // bn), device=h.device, dtype=torch.float32)
-        _routed_dgrad_kernel[((triton.cdiv(R, bm) + E) * (I // bn),)](
-            dy, down, h, offsets, tokens, weights, dh, dp, E, D, I, bm, bn, bk,
-            num_warps=4, num_stages=3)
+        recompute = gu is None
+        if recompute:
+            bm, bcol, bk = (128, 32, 64) if bn == 32 else (64, 64, 32)
+        else:
+            bm, bcol, bk = 64, bn, 64
+        grad = torch.empty((R, 2 * I if recompute else I), device=h.device, dtype=h.dtype)
+        dp = torch.empty((R, I // bcol), device=h.device, dtype=torch.float32)
+        _routed_dgrad_kernel[((triton.cdiv(R, bm) + E) * (I // bcol),)](
+            dy, down, h, x, gate_up if recompute else None, offsets, tokens, weights,
+            grad, dp, E, D, I, bm, bcol, bk, num_warps=4, num_stages=3)
         ddown = torch.empty_like(down)
         bm = 256 if I % 128 and D % 256 == 0 else (128 if D % 128 == 0 else 64)
         bk = 64 if bn == 128 else 32
         _routed_wgrad_kernel[(E * (D // bm) * (I // bn),)](
             dy, h, offsets, tokens, weights, order, ddown, D, I, bm, bn, bk,
             num_warps=4, num_stages=3)
-        dx = _swiglu_dgrad(gu, dh, gate_up, offsets)
-        dgate_up = _swiglu_wgrad(gu, dh, x, offsets, token_index=tokens, order=order,
-                                 BLOCK_N=min(64, bn))
+        if recompute:
+            dx = _grouped_gemm(grad, gate_up, offsets, transpose_w=True)
+            dgate_up = torch.empty_like(gate_up)
+            _routed_gate_wgrad_kernel[((I // bcol) * (D // 128), E)](
+                grad, x, tokens, offsets, order, dgate_up, None, None, 2 * I, D,
+                BLOCK_M=2 * bcol, BLOCK_N=128, BLOCK_K=64, num_warps=4, num_stages=3)
+        else:
+            dx = _swiglu_dgrad(gu, grad, gate_up, offsets)
+            dgate_up = _swiglu_wgrad(gu, grad, x, offsets, token_index=tokens, order=order,
+                                     BLOCK_N=min(64, bn))
         return (_sum_topk_rows(dx, inverse, ctx.top_k), dgate_up, ddown, None,
                 dp.sum(1).to(weights.dtype), None, None, None, None, None)
 
