@@ -165,7 +165,7 @@ class TrainingFastPathsTest(unittest.TestCase):
 
     def test_high_k_scatter_matches_ordered_fp32_reduction(self):
         torch.manual_seed(130)
-        d, inter, experts, k, n = 128, 96, 37, 16, 8195
+        d, inter, experts, k, n = 512, 96, 128, 16, 4099
         scores = torch.randn(n, experts, device="cuda")
         scores[:, (0, 2, -1)] = -torch.inf
         scores[:, 1] += 5

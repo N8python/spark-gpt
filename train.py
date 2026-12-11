@@ -2985,9 +2985,12 @@ class Experts(nn.Module):
         if (_use_fused_swiglu(hidden_states) and top_k >= 2
                 and self.hidden_dim % 64 == 0 and self.intermediate_dim % 32 == 0
                 and sorted_weights.dtype == hidden_states.dtype):
+            gate_up, down = self.gate_up_proj, self.down_proj
+            if self.training and torch.is_grad_enabled() and hasattr(self, "_bf16_views"):
+                gate_up, down = self._bf16_views
             return _RoutedExperts.apply(
-                hidden_states.contiguous(), self.gate_up_proj.to(hidden_states.dtype),
-                self.down_proj.to(hidden_states.dtype).contiguous(), offsets, sorted_weights,
+                hidden_states.contiguous(), gate_up.to(hidden_states.dtype),
+                down.to(hidden_states.dtype).contiguous(), offsets, sorted_weights,
                 inverse_permutation, sorted_token_indices, top_k, tokens_per_expert,
                 torch.is_grad_enabled(),
             )
@@ -3473,13 +3476,14 @@ if triton is not None:
         HAS_C: tl.constexpr, UPDATE: tl.constexpr, WRITE_OUT: tl.constexpr,
         ROWSQ: tl.constexpr, SYMMETRIC: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-        GROUP_M: tl.constexpr,
+        GROUP_M: tl.constexpr, CACHE=None,
     ):
         """Out[b] = alpha * A[b] @ B[b] + beta * C[b]; fp32 accumulation,
         arbitrary strides, tiles must divide M/N/K (checked by the caller).
         With UPDATE, the result (rounded to Out's dtype as it would be stored)
         is applied to an fp32 parameter, P[b] += neg_lr * result, P[b] at
-        address P_PTRS[b] with element strides (spm, spn); with WRITE_OUT it is
+        address P_PTRS[b] with element strides (spm, spn). CACHE optionally
+        refreshes a BF16 copy of the updated FP32 weight. With WRITE_OUT it is
         also written to Out (used by sharded Muon to exchange the bf16 updates).
         With ROWSQ, each tile also stores the sums of squares of its (rounded)
         result along one axis: ROWSQ=1 sums over the tile's columns into
@@ -3525,7 +3529,11 @@ if triton is not None:
             upd = rounded.to(tl.float32)
             p_base = tl.load(P_PTRS + bid).to(tl.pointer_type(tl.float32))
             p_ptrs = p_base + rm[:, None] * spm + rn[None, :] * spn
-            tl.store(p_ptrs, tl.load(p_ptrs) + neg_lr * upd)
+            value = tl.load(p_ptrs) + neg_lr * upd
+            tl.store(p_ptrs, value)
+            if CACHE is not None:
+                shadow = tl.load(CACHE + bid).to(tl.pointer_type(tl.bfloat16))
+                tl.store(shadow + rm[:, None] * spm + rn[None, :] * spn, value.to(tl.bfloat16))
         else:
             out_ptrs = Out + bid * sob + rm[:, None] * som + rn[None, :] * son
             rounded = acc.to(Out.dtype.element_ty)
@@ -3547,7 +3555,7 @@ if triton is not None:
     @triton.jit
     def _apply_bf16_update_kernel(
         O, P_PTRS, R, C, sob, sor, soc, neg_lr,
-        BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr,
+        BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr, CACHE=None,
     ):
         """P[b] += neg_lr * O[b]: O is a (B, R, C) bf16 stack with arbitrary
         strides, P[b] a contiguous fp32 (R, C) parameter at address P_PTRS[b]."""
@@ -3562,16 +3570,23 @@ if triton is not None:
         p_base = tl.load(P_PTRS + bid).to(tl.pointer_type(tl.float32))
         p_ptrs = p_base + rr[:, None] * C + rc[None, :]
         p = tl.load(p_ptrs, mask=mask, other=0.0)
-        tl.store(p_ptrs, p + neg_lr * o, mask=mask)
+        value = p + neg_lr * o
+        tl.store(p_ptrs, value, mask=mask)
+        if CACHE is not None:
+            shadow = tl.load(CACHE + bid).to(tl.pointer_type(tl.bfloat16))
+            tl.store(shadow + rr[:, None] * C + rc[None, :], value.to(tl.bfloat16), mask=mask)
 
 
 def _apply_bf16_update(ortho, p_ptrs, neg_lr: float) -> None:
     """One pass applying a (B, R, C) bf16 orthogonalized update to fp32 params."""
     batch, rows, cols = ortho.shape
     grid = (triton.cdiv(rows, 64), triton.cdiv(cols, 128), batch)
+    cache = None
+    if p_ptrs.ndim == 2:
+        p_ptrs, cache = p_ptrs.unbind()
     _apply_bf16_update_kernel[grid](
         ortho, p_ptrs, rows, cols, *ortho.stride(), float(neg_lr),
-        BLOCK_R=64, BLOCK_C=128, num_warps=8,
+        BLOCK_R=64, BLOCK_C=128, CACHE=cache, num_warps=8,
     )
 
 
@@ -3615,7 +3630,7 @@ def _row_scaled_update(ortho, scale, p_ptrs, neg_lr: float) -> None:
 if triton is not None:
 
     @triton.jit
-    def _momentum_stage_kernel(G, V, U, n, w_v, w_u, BLOCK: tl.constexpr):
+    def _momentum_stage_kernel(G, V, U, n, w_v, w_u, BLOCK: tl.constexpr, PEER=None):
         """v <- lerp(v, g, w_v) in place (fp32); u <- lerp(g, v_new, w_u)
         stored in U's dtype. Uses torch.lerp's weight<0.5 formula for the
         first and its weight>=0.5 formula for the second, so the results are
@@ -3624,6 +3639,9 @@ if triton is not None:
         offs = pid * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n
         g = tl.load(G + offs, mask=mask, other=0.0)
+        if PEER is not None:
+            other = tl.load(PEER + offs, mask=mask, other=0.0)
+            g = g.to(tl.float32) * 0.5 + other.to(tl.float32) * 0.5
         v = tl.load(V + offs, mask=mask, other=0.0)
         v_new = v + w_v * (g - v)
         u = v_new - (v_new - g) * (1.0 - w_u)
@@ -3640,14 +3658,14 @@ def _momentum_stage_supported(g, v, u, momentum: float) -> bool:
     )
 
 
-def _momentum_stage(g, v, u, momentum: float) -> None:
+def _momentum_stage(g, v, u, momentum: float, peer=None) -> None:
     """One fused pass: momentum buffer update + Nesterov update staged as
     bf16. Saves re-reading g and v (the step is bandwidth bound on GB10)."""
     n = g.numel()
     grid = (triton.cdiv(n, 4096),)
     _momentum_stage_kernel[grid](
         g.view(-1), v.view(-1), u.view(-1), n, 1.0 - momentum, momentum,
-        BLOCK=4096, num_warps=8,
+        PEER=peer, BLOCK=4096, num_warps=8,
     )
 
 
@@ -3663,7 +3681,8 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_
     """out = alpha * bmm(A, B) + beta * C with a fixed, shape-derived tile
     config.  No autotuning: every DDP rank must pick the same kernel so the
     Muon updates stay bit-identical across ranks. update = (param pointer
-    table (B,) int64, row stride, col stride, -lr): apply the result (rounded
+    table (B,) int64, or (2, B) when its second row points to BF16 copies,
+    row stride, col stride, -lr): apply the result (rounded
     to out's dtype) to fp32 parameters (and also write out when write_out=True).
     symmetric=True requires a symmetric result (Gram or its polynomial).
     rowsq = 1 / 2: also return the fp32 sums of squares of out along its last /
@@ -3695,13 +3714,16 @@ def _bmm_epilogue(A, B, out, *, C=None, alpha=1.0, beta=0.0, update=None, write_
         sq = torch.empty((batch, tiles, kept), device=out.device, dtype=torch.float32)
     else:
         sq, tiles, kept = out, 0, 0
+    cache = None
+    if update is not None and p_ptrs.ndim == 2:
+        p_ptrs, cache = p_ptrs.unbind()
     _bmm_epilogue_kernel[grid](
         A, B, C, out, m, n, k,
         *A.stride(), *B.stride(), *strides_c, *out.stride(),
         float(alpha), float(beta), p_ptrs, spm, spn, float(neg_lr),
         sq, tiles * kept, kept,
         HAS_C=C is not out, UPDATE=update is not None, WRITE_OUT=write_out, ROWSQ=rowsq, SYMMETRIC=symmetric,
-        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8, CACHE=cache,
         num_warps=8 if block_n == 256 and block_m == 128 else 4,
         num_stages=3 if block_n == 256 else 4,
     )
@@ -3772,7 +3794,7 @@ def _newtonschulz5_batched(X: torch.Tensor, steps: int = 5, update=None,
         target = None
         if update is not None:
             ptrs, neg_lr, strides = update
-            target = (ptrs[part], neg_lr, strides)
+            target = (ptrs[..., part], neg_lr, strides)
         result = _ns_group(X[part], work[part], coeffs, True, target, row_sq,
                            write_out, polar_express)
         if row_sq and target is None:
@@ -3838,6 +3860,16 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                         normuon=False, normuon_beta2=0.95, shard_muon=True,
                         polar_express=False)
         super().__init__(param_groups, defaults)
+        self._expert_views = [p._expert_view for group in self.param_groups
+                              for p in group["params"] if hasattr(p, "_expert_view")]
+
+    def zero_grad(self, set_to_none=True):
+        super().zero_grad(set_to_none=set_to_none)
+        for view in self._expert_views:
+            if set_to_none:
+                view.grad = None
+            elif view.grad is not None:
+                view.grad.zero_()
 
     def load_state_dict(self, state_dict):
         super().load_state_dict(state_dict)
@@ -3854,16 +3886,22 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
         return loss
 
     def _param_ptrs(self, items, batch_sizes):
-        """(B,) int64 device table of each staged matrix's fp32 parameter address
-        (cached: parameters do not move between steps)."""
-        ptrs = []
-        for (p, _, _), batch_size in zip(items, batch_sizes):
-            ptrs += [p.data_ptr() + i * p.stride(0) * p.element_size() if p.ndim == 3
-                     else p.data_ptr() for i in range(batch_size)]
+        """Table of FP32 weight addresses, optionally paired with the BF16
+        views refreshed by the same update. Neither moves between steps."""
+        params = [p for p, _, _ in items]
+        cached_views = hasattr(params[0], "_expert_view")
+        views = [p._expert_view for p in params] if cached_views else []
         cache = self.__dict__.setdefault("_ptr_cache", {})
-        key = tuple(ptrs)
+        key = tuple((p.data_ptr(), n, p.stride(0)) for p, n in zip(
+            params + views, batch_sizes * (2 if cached_views else 1)))
         if key not in cache:
-            cache[key] = torch.tensor(ptrs, dtype=torch.int64, device=items[0][0].device)
+            def addresses(group):
+                return [p.data_ptr() + i * p.stride(0) * p.element_size()
+                        for p, count in zip(group, batch_sizes) for i in range(count)]
+            ptrs = addresses(params)
+            if cached_views:
+                ptrs = [ptrs, addresses(views)]
+            cache[key] = torch.tensor(ptrs, dtype=torch.int64, device=params[0].device)
         return cache[key]
 
     def _stage_muon_items(self, group, items, batch_sizes, ndim, rows, cols):
@@ -3888,8 +3926,51 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
             offset += batch_size
         return stacked
 
+    def _queue_expert_grads(self, params, rank):
+        # Use the same layer ownership as ordinary sharded Muon. Both ranks
+        # send the peer's half and keep only the gradients needed for their
+        # own orthogonalizations. Queue all transfers before the first wait.
+        half = len(params) // 2
+        peer = 1 - rank
+        for i in range(half):
+            local, remote = params[i + rank * half], params[i + peer * half]
+            send = remote._expert_view.grad
+            recv = torch.empty_like(send)
+            reqs = dist.batch_isend_irecv([
+                dist.P2POp(dist.isend, send, peer),
+                dist.P2POp(dist.irecv, recv, peer),
+            ])
+            yield local, remote, recv, reqs
+
+    def _step_expert_shards(self, group, jobs, rank, pending):
+        # Stream one bank at a time. The fused first pass adds the two
+        # already-BF16 gradients in FP32 before updating the FP32 momentum.
+        peer = 1 - rank
+        for p, remote, recv, reqs in jobs:
+            g = p._expert_view.grad
+            batch, rows, cols = p.shape
+            lr = group["lr"] * max(1, rows / cols) ** 0.5
+            state = self.state[p]
+            if "v" not in state:
+                state["v"] = torch.zeros_like(p)
+            staged = torch.empty_like(g)
+            for req in reqs:
+                req.wait()
+            _momentum_stage(g, state["v"], staged, group["momentum"], recv)
+            ptrs = self._param_ptrs([(p, None, None)], [batch])
+            out = _newtonschulz5_batched(
+                staged, steps=group["ns_steps"], update=(ptrs, -lr, (cols, 1)),
+                write_out=True, polar_express=group.get("polar_express", False),
+            )
+            other = torch.empty_like(out)
+            handles = dist.batch_isend_irecv([
+                dist.P2POp(dist.isend, out, peer),
+                dist.P2POp(dist.irecv, other, peer),
+            ])
+            pending.append((handles, [([(remote, None, None)], [batch], other)], lr, out))
+
     def _muon_group(self, group):
-        params = [p for p in group["params"] if p.grad is not None]
+        params = [p for p in group["params"] if p.grad is not None or hasattr(p, "_expert_view")]
         if not params:
             return
         by_shape_raw: dict[tuple[int, int, int], list] = {}
@@ -3907,6 +3988,19 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
         world_size = dist.get_world_size() if distributed else 1
         pending_muon = []
         pending_normuon = []
+
+        jobs = []
+        for shape, ps in list(by_shape_raw.items()):
+            if not hasattr(ps[0], "_expert_view"):
+                continue
+            del by_shape_raw[shape]
+            if not any(p._expert_view.grad is not None for p in ps):
+                continue
+            if (world_size != 2 or group["normuon"] or not group["nesterov"]
+                    or not 0.5 < group["momentum"] <= 1
+                    or any(p._expert_view.grad is None for p in ps)):
+                raise RuntimeError("Incompatible optimizer state or missing sharded expert gradient")
+            jobs.extend(self._queue_expert_grads(ps, rank))
 
         for (ndim, rows, cols), shape_params in by_shape_raw.items():
             batch_sizes = [1 if ndim == 2 else p.shape[0] for p in shape_params]
@@ -4036,6 +4130,7 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                 alpha=-lr,
             )
 
+        self._step_expert_shards(group, jobs, rank, pending_muon)
         # Finish overlapped peer update exchanges and apply peer shards
         for reqs, slices, lr, _keepalive in pending_muon:
             for req in reqs:
@@ -4173,6 +4268,56 @@ def scaled_adamw_beta2(tokens_per_step: int) -> float:
     return ADAMW_BETA2_REF ** (tokens_per_step / ADAMW_BETA2_REF_TOKENS)
 
 
+
+def _refresh_expert_views(bank, incompatible_keys=None):
+    # Keep the cast off the steady-state path, including after resume. These
+    # leaf tensors do not belong to the state dict or DDP's gradient buckets.
+    with torch.no_grad():
+        for master, view in zip((bank.gate_up_proj, bank.down_proj), bank._bf16_views):
+            view.copy_(master)
+            view.grad = None
+
+
+def _expert_exchange_supported(model, shard_muon, normuon, momentum):
+    """Only BF16 expert matmuls with a two-way, whole-layer Muon shard.
+    No lossy conversion of FP32 gradients (e.g. the FP8 weight gradient).
+    Skip small banks where launch overhead can dominate the exchange."""
+    cfg = model.config
+    if (not shard_muon or normuon or not 0.5 < momentum <= 1 or FP8_MLP
+            or not FUSED_SWIGLU or cfg.num_experts_per_tok < 2 or not cfg.num_experts
+            or dist.get_world_size() != 2 or cfg.hidden_size % 64
+            or cfg.moe_intermediate_size % 32):
+        return False
+    banks = [layer.mlp.experts for layer in model.layers if layer.is_sparse]
+    if not banks or len(banks) % 2 or banks[0].down_proj.numel() < 2**21:
+        return False
+    return all(p.requires_grad and p.is_cuda and p.is_contiguous() and p.dtype == torch.float32
+               and _bmm_epilogue_supported(min(p.shape[1:]), max(p.shape[1:]))
+               for bank in banks for p in bank.parameters())
+
+
+def _wrap_ddp(model, *, shard_muon, normuon, momentum):
+    # DDP still broadcasts the FP32 masters at construction. It only installs
+    # gradient reducers for trainable leaves. The sharded optimizer owns the
+    # remaining gradients directly and refreshes the BF16 views in its epilogue.
+    banks = []
+    if _expert_exchange_supported(model, shard_muon, normuon, momentum):
+        banks = [layer.mlp.experts for layer in model.layers if layer.is_sparse]
+        for bank in banks:
+            bank.requires_grad_(False)
+    ddp = torch.nn.parallel.DistributedDataParallel(
+        model, device_ids=[torch.cuda.current_device()], broadcast_buffers=False,
+        gradient_as_bucket_view=True,
+    )
+    for bank in banks:
+        params = (bank.gate_up_proj, bank.down_proj)
+        bank._bf16_views = tuple(p.detach().bfloat16().requires_grad_() for p in params)
+        for p, view in zip(params, bank._bf16_views):
+            p._expert_view = view
+        bank.register_load_state_dict_post_hook(_refresh_expert_views)
+    return ddp
+
+
 def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
                     tokens_per_step: int):
     """muP groups: Muon on 2-D body at base lr (width-invariant); AdamW on
@@ -4182,7 +4327,7 @@ def build_optimizer(model: torch.nn.Module, args: argparse.Namespace, *,
     head_mult = args.mup_base_dim / args.model_dim
     muon_params, adamw_const, adamw_head, adamw_router = [], [], [], []
     for name, param in model.named_parameters():
-        if not param.requires_grad:
+        if not param.requires_grad and not hasattr(param, "_expert_view"):
             continue
         if "lm_head" in name:
             adamw_head.append(param)
@@ -5063,10 +5208,8 @@ def main() -> None:
         # rank, so broadcasting them before every forward is unnecessary.
         # gradient_as_bucket_view avoids copying all fp32 gradients into DDP
         # buckets every step (saves 202 MB on 50M, 1.76 GB / ~16 ms on 0.6B).
-        model = torch.nn.parallel.DistributedDataParallel(
-            model, device_ids=[0], broadcast_buffers=False,
-            gradient_as_bucket_view=True,
-        )
+        model = _wrap_ddp(model, shard_muon=args.shard_muon, normuon=args.normuon,
+                          momentum=args.muon_momentum)
     if args.compile:
         if args.autotune_gemm:
             enable_triton_gemm_autotune()
@@ -5248,8 +5391,8 @@ def main() -> None:
     # ---- resume ----
     # The packed-batch schedule is deterministic (data_seed + fingerprint below), so a
     # checkpoint only needs the per-rank step count to rejoin the exact stream.
-    # Every rank writes/reads its OWN local copy (no shared fs across Sparks);
-    # model/optimizer states are identical across ranks by DDP construction.
+    # Every rank writes/reads its OWN local copy (no shared fs across Sparks).
+    # Model weights are replicated. Sharded Muon velocities belong to this rank.
     fingerprint = {
         "train_path": args.train_path,
         "model_config": asdict(config),
@@ -5316,7 +5459,7 @@ def main() -> None:
         if distributed:
             dist.all_reduce(warm_loss_sum, op=dist.ReduceOp.SUM)
         warm_loss = warm_loss_sum / warm_global_tokens
-        model.zero_grad(set_to_none=True)
+        optimizer.zero_grad(set_to_none=True)
         if FP8_MLP:  # the prewarm step's amax seeds the first real step's fp8 scales
             fp8_update_scales(raw_model)
         torch.cuda.synchronize()

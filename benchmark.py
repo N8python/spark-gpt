@@ -31,6 +31,8 @@ def arguments():
     p.add_argument("--intermediate", type=int, help="expert width, defaults to 1536 / K")
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--no-optimizer", action="store_true", help="time only forward and backward")
+    p.add_argument("--gpu-snapshots", action="store_true",
+                   help="avoid slow CPU copies for large models on unified memory systems")
     p.add_argument("--fp8", action="store_true", help="also compare the opt-in FP8 MLP to BF16")
     args = p.parse_args()
     if min(args.tokens, args.layers, args.top_k, args.repeats) < 1:
@@ -47,8 +49,8 @@ def arguments():
 
 
 def gradient_stats(reference, model):
-    # Accumulate FP32 dot products per tensor and FP64 totals without a full
-    # second copy of the model on the GPU. Report the transformer separately
+    # Aggregate FP32 dot products per tensor and FP64 totals, keeping the
+    # temporary error tensor to one parameter. Report the body separately
     # so the vocabulary readout cannot hide errors in the blocks.
     totals = torch.zeros(2, 4, dtype=torch.float64, device="cuda")
     for name, p in model.named_parameters():
@@ -61,6 +63,18 @@ def gradient_stats(reference, model):
         a, b, c, d = (x.item() for x in (gg, hh, gh, err))
         out[key] = dict(relative_l2=math.sqrt(d / a), cosine=c / math.sqrt(a * b))
     return out
+
+
+def cuda_model(mod, cfg):
+    # Packed expert parameters are uninitialized until the muP reset or
+    # load_state_dict below. Skip copying gigabytes of empty CPU storage.
+    model = mod.ByteLM(cfg)
+    for bank in model.modules():
+        if isinstance(bank, mod.Experts):
+            for name in ("gate_up_proj", "down_proj"):
+                param = getattr(bank, name)
+                setattr(bank, name, torch.nn.Parameter(torch.empty_like(param, device="cuda")))
+    return model.cuda()
 
 
 def compare(args, rank, world):
@@ -87,23 +101,30 @@ def compare(args, rank, world):
     config = dict(num_hidden_layers=args.layers, num_experts=args.experts,
                   num_experts_per_tok=args.top_k, moe_intermediate_size=args.intermediate)
     torch.manual_seed(9824)
-    initial = base.ByteLM(base.ModelConfig(**config)).cuda()
+    initial = cuda_model(base, base.ModelConfig(**config))
     base.apply_mup_init(initial, base_dim=256, emb_std=.02, hidden_std=.02)
     with torch.no_grad():
         initial.lm_head.weight.normal_(0, .02)
-    weights = initial.cpu().state_dict()
+    weights = (initial if args.gpu_snapshots else initial.cpu()).state_dict()
     del initial
     reference = {}
 
     def trial(label, mod, fp8):
         mod.FP8_MLP = fp8
         cfg = mod.ModelConfig(**config)
-        raw = mod.ByteLM(cfg)
-        raw.load_state_dict(weights)
-        raw.cuda()
+        print(f"Setting up {label} on rank {rank}", flush=True)
+        if args.gpu_snapshots:
+            raw = cuda_model(mod, cfg)
+            raw.load_state_dict(weights)
+        else:
+            raw = mod.ByteLM(cfg)
+            raw.load_state_dict(weights)
+            raw.cuda()
         mod.enable_triton_gemm_autotune()
         model = raw
-        if world > 1:
+        if world == 2 and not args.no_optimizer and hasattr(mod, "_wrap_ddp"):
+            model = mod._wrap_ddp(raw, shard_muon=True, normuon=False, momentum=.95)
+        elif world > 1:
             model = torch.nn.parallel.DistributedDataParallel(
                 raw, device_ids=[torch.cuda.current_device()], broadcast_buffers=False,
                 gradient_as_bucket_view=True)
@@ -116,7 +137,7 @@ def compare(args, rank, world):
                 tokens_per_step=args.tokens * world)
 
         def run(mark=None):
-            raw.zero_grad(set_to_none=True)
+            (raw if args.no_optimizer else opt).zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 result = model(ids, pos, cu, max_len, targets=tgt,
                                output_router_logits=bool(args.experts))
@@ -157,7 +178,9 @@ def compare(args, rank, world):
             nll = run(events[2 * i + 1])
         events[-1].record()
         torch.cuda.synchronize()
-        peak = torch.cuda.max_memory_allocated() / 2**30
+        # Exclude the benchmark-only snapshots from the model's peak.
+        observer = sum(t.nbytes for d in (weights, reference) for t in d.values() if t.is_cuda)
+        peak = (torch.cuda.max_memory_allocated() - observer) / 2**30
         times = torch.tensor([[a.elapsed_time(c), a.elapsed_time(b), b.elapsed_time(c)]
                               for a, b, c in zip(events[::2], events[1::2], events[2::2])],
                              device="cuda")
@@ -166,7 +189,14 @@ def compare(args, rank, world):
             dist.all_reduce(times, op=dist.ReduceOp.MAX)
         # No work below this point contributes to the timed interval.
         for name, p in raw.named_parameters():
-            if not torch.equal(weights[name], p.detach().cpu()):
+            if hasattr(p, "_expert_view"):
+                # The optimizer consumes two BF16 gradients on one owner.
+                # Reconstruct the full FP32 mean outside the timed region.
+                p.grad = p._expert_view.grad.float().mul_(.5)
+                dist.all_reduce(p.grad)
+                if not torch.equal(p.bfloat16(), p._expert_view):
+                    raise RuntimeError(f"{label} has a stale BF16 copy of {name}")
+            if not torch.equal(weights[name], p.detach().to(weights[name].device)):
                 raise RuntimeError(f"{label} changed the fixed weights of {name}")
         if rank == 0:
             times = times.cpu().numpy()
@@ -176,11 +206,13 @@ def compare(args, rank, world):
                            **config, optimizer=not args.no_optimizer, nll=nll.item() / tokens,
                            step_ms=duration, forward_backward_ms=body, update_ms=update,
                            samples_ms=times[:, 0].tolist(), tokens_per_second=tokens * 1000 / duration,
-                           peak_allocated_gib_rank0=peak)
+                           peak_allocated_gib_rank0=peak,
+                           expert_exchange=any(hasattr(p, "_expert_view") for p in raw.parameters()))
             if reference:
                 metrics["gradients"] = gradient_stats(reference, raw)
             else:
-                reference.update({k: p.grad.cpu() for k, p in raw.named_parameters()})
+                reference.update({k: p.grad.clone() if args.gpu_snapshots else p.grad.cpu()
+                                  for k, p in raw.named_parameters()})
             print("RESULT", json.dumps(metrics, allow_nan=False), flush=True)
 
     variants = [("reference", base, False), ("bf16", train, False)]
