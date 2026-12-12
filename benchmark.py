@@ -31,6 +31,8 @@ def arguments():
     p.add_argument("--intermediate", type=int, help="expert width, defaults to 1536 / K")
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--no-optimizer", action="store_true", help="time only forward and backward")
+    p.add_argument("--forward-reference", action="store_true",
+                   help="compare only the reference NLL if its optimizer or gradients do not fit")
     p.add_argument("--gpu-snapshots", action="store_true",
                    help="keep reference gradients on the GPU to avoid CPU copies")
     p.add_argument("--fp8", action="store_true", help="also compare the opt-in FP8 MLP to BF16")
@@ -113,6 +115,16 @@ def compare(args, rank, world):
         return model
 
     reference = {}
+    if args.forward_reference:
+        print(f"Checking reference NLL without optimizer or gradients on rank {rank}", flush=True)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            initial = initialize(base)
+            ref_nll = initial(ids, pos, cu, max_len, targets=tgt, output_router_logits=False)
+            del initial
+        if world > 1:
+            dist.all_reduce(ref_nll)
+        print(f"Reference NLL {ref_nll.item() / tokens:.7f}", flush=True)
+        torch.cuda.empty_cache()
 
     def trial(label, mod, fp8):
         mod.FP8_MLP = fp8
@@ -188,6 +200,8 @@ def compare(args, rank, world):
             dist.all_reduce(times, op=dist.ReduceOp.MAX)
         # No work below this point contributes to the timed interval.
         print(f"{label} checking fixed weights on rank {rank}", flush=True)
+        if args.forward_reference:
+            (raw if args.no_optimizer else opt).zero_grad(set_to_none=True)
         del run, model
         if not args.no_optimizer:
             del opt
@@ -204,8 +218,9 @@ def compare(args, rank, world):
                 # Reconstruct the gradient mean outside the timed region.
                 # The ownership and nonzero updates are tested separately.
                 view = p._expert_view
-                p.grad = view.grad.float().mul(.5)
-                dist.all_reduce(p.grad)
+                if not args.forward_reference:
+                    p.grad = view.grad.float().mul(.5)
+                    dist.all_reduce(p.grad)
                 if not torch.equal(p.to(view.dtype), view):
                     raise RuntimeError(f"{label} has a stale compute copy of {name}")
         if rank == 0:
@@ -221,14 +236,18 @@ def compare(args, rank, world):
                            samples_ms=times[:, 0].tolist(), tokens_per_second=tokens * 1000 / duration,
                            peak_allocated_gib_rank0=peak,
                            expert_exchange=any(hasattr(p, "_expert_view") for p in raw.parameters()))
-            if reference:
+            if args.forward_reference:
+                metrics["reference_nll"] = ref_nll.item() / tokens
+            elif reference:
                 metrics["gradients"] = gradient_stats(reference, raw)
             else:
                 reference.update({k: p.grad.detach() if args.gpu_snapshots else p.grad.cpu()
                                   for k, p in raw.named_parameters()})
             print("RESULT", json.dumps(metrics, allow_nan=False), flush=True)
 
-    variants = [("reference", base, False), ("bf16", train, False)]
+    variants = [("bf16", train, False)]
+    if not args.forward_reference:
+        variants.insert(0, ("reference", base, False))
     if args.fp8:
         variants.append(("fp8-mlp", train, True))
     for variant in variants:
