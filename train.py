@@ -1508,12 +1508,14 @@ class _FP8MLPBlock(torch.autograd.Function):
 # --------------------------------------------------------------------------- #
 # fp8 MoE experts (Triton): grouped versions of the _FP8MLPBlock kernels
 # --------------------------------------------------------------------------- #
-def _use_fp8_moe(experts, x: torch.Tensor) -> bool:
-    if not (FP8_MLP and experts.training and triton is not None and x.is_cuda
-            and x.dtype == torch.bfloat16):
-        return False
-    d, inter = experts.hidden_dim, experts.intermediate_dim
+def _fp8_expert_shape(d, inter):
     return d % 128 == 0 and (d <= 2048 or (d & (d - 1)) == 0) and inter % 32 == 0
+
+
+def _use_fp8_moe(experts, x: torch.Tensor) -> bool:
+    return (FP8_MLP and experts.training and triton is not None and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and _fp8_expert_shape(experts.hidden_dim, experts.intermediate_dim))
 
 
 @triton.jit
@@ -2849,17 +2851,17 @@ class Experts(nn.Module):
         )
         offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
+        gate_up, down = self.gate_up_proj, self.down_proj
+        if hasattr(self, "_compute_views") and (self.training or not torch.is_grad_enabled()):
+            gate_up, down = self._compute_views
         if _use_fp8_moe(self, hidden_states):
             return _FP8Experts.apply(
-                hidden_states, self.gate_up_proj, self.down_proj, sorted_token_indices,
+                hidden_states, gate_up, down, sorted_token_indices,
                 inverse_permutation, offsets, top_k, self.fp8_scale, self.fp8_amax, sorted_weights,
             )
         if (_use_fused_swiglu(hidden_states)
                 and self.hidden_dim % 64 == 0 and self.intermediate_dim % 32 == 0
                 and sorted_weights.dtype == hidden_states.dtype):
-            gate_up, down = self.gate_up_proj, self.down_proj
-            if self.training and torch.is_grad_enabled() and hasattr(self, "_bf16_views"):
-                gate_up, down = self._bf16_views
             return _RoutedExperts.apply(
                 hidden_states.contiguous(), gate_up.to(hidden_states.dtype),
                 down.to(hidden_states.dtype).contiguous(), offsets, sorted_weights,
@@ -3761,7 +3763,8 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
         """Table of FP32 weight addresses, optionally paired with the BF16
         views refreshed by the same update. Neither moves between steps."""
         params = [p for p, _, _ in items]
-        cached_views = hasattr(params[0], "_expert_view")
+        cached_views = (hasattr(params[0], "_expert_view")
+                        and params[0]._expert_view.dtype == torch.bfloat16)
         views = [p._expert_view for p in params] if cached_views else []
         cache = self.__dict__.setdefault("_ptr_cache", {})
         key = tuple((p.data_ptr(), n, p.stride(0)) for p, n in zip(
@@ -3816,7 +3819,7 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
 
     def _step_expert_shards(self, group, jobs, rank, pending):
         # Stream one bank at a time. The fused first pass adds the two
-        # already-BF16 gradients in FP32 before updating the FP32 momentum.
+        # local gradients in FP32 before updating the FP32 momentum.
         peer = 1 - rank
         for p, remote, recv, reqs in jobs:
             g = p._expert_view.grad
@@ -3825,7 +3828,7 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
             state = self.state[p]
             if "v" not in state:
                 state["v"] = torch.zeros_like(p)
-            staged = torch.empty_like(g)
+            staged = torch.empty_like(g, dtype=torch.bfloat16)
             for req in reqs:
                 req.wait()
             _momentum_stage(g, state["v"], staged, group["momentum"], recv)
@@ -4142,20 +4145,22 @@ def scaled_adamw_beta2(tokens_per_step: int) -> float:
 
 
 def _refresh_expert_views(bank, incompatible_keys=None):
-    # Keep the cast off the steady-state path, including after resume. These
-    # leaf tensors do not belong to the state dict or DDP's gradient buckets.
+    # Refresh after resume. The local autograd leaves are outside the
+    # state dict and DDP gradient buckets. FP32 views already alias masters.
     with torch.no_grad():
-        for master, view in zip((bank.gate_up_proj, bank.down_proj), bank._bf16_views):
-            view.copy_(master)
+        for master, view in zip((bank.gate_up_proj, bank.down_proj), bank._compute_views):
+            if view.dtype != master.dtype:
+                view.copy_(master)
             view.grad = None
 
 
 def _expert_exchange_supported(model, shard_muon, normuon, momentum):
-    """Only BF16 expert matmuls with a two-way, whole-layer Muon shard.
-    No lossy conversion of FP32 gradients (e.g. the FP8 weight gradient).
+    """Two-way whole-layer Muon sharding with native gradient dtypes.
     Skip small banks where launch overhead can dominate the exchange."""
     cfg = model.config
-    if (not shard_muon or normuon or not 0.5 < momentum <= 1 or FP8_MLP
+    if FP8_MLP and not _fp8_expert_shape(cfg.hidden_size, cfg.moe_intermediate_size):
+        return False
+    if (not shard_muon or normuon or not 0.5 < momentum <= 1
             or not FUSED_SWIGLU or not cfg.num_experts
             or dist.get_world_size() != 2 or cfg.hidden_size % 64
             or cfg.moe_intermediate_size % 32):
@@ -4171,7 +4176,7 @@ def _expert_exchange_supported(model, shard_muon, normuon, momentum):
 def _wrap_ddp(model, *, shard_muon, normuon, momentum):
     # DDP still broadcasts the FP32 masters at construction. It only installs
     # gradient reducers for trainable leaves. The sharded optimizer owns the
-    # remaining gradients directly and refreshes the BF16 views in its epilogue.
+    # remaining gradients directly, refreshing BF16 copies in its epilogue.
     banks = []
     if _expert_exchange_supported(model, shard_muon, normuon, momentum):
         banks = [layer.mlp.experts for layer in model.layers if layer.is_sparse]
@@ -4183,8 +4188,11 @@ def _wrap_ddp(model, *, shard_muon, normuon, momentum):
     )
     for bank in banks:
         params = (bank.gate_up_proj, bank.down_proj)
-        bank._bf16_views = tuple(p.detach().bfloat16().requires_grad_() for p in params)
-        for p, view in zip(params, bank._bf16_views):
+        # FP8 quantizes from FP32 and produces FP32 weight gradients. Alias
+        # master storage and send those gradients without a BF16 round trip.
+        dtype = torch.float32 if FP8_MLP else torch.bfloat16
+        bank._compute_views = tuple(p.detach().to(dtype).requires_grad_() for p in params)
+        for p, view in zip(params, bank._compute_views):
             p._expert_view = view
         bank.register_load_state_dict_post_hook(_refresh_expert_views)
     return ddp

@@ -21,7 +21,9 @@ def optimizer(model):
     return train.build_optimizer(model, args, tokens_per_step=98304)[0]
 
 
-def check():
+def check(fp8):
+    train.FP8_MLP = fp8
+    dtype = torch.float32 if fp8 else torch.bfloat16
     rank = dist.get_rank()
     assert dist.get_world_size() == 2
     config = train.ModelConfig(num_hidden_layers=4, hidden_size=256, num_attention_heads=2,
@@ -52,8 +54,8 @@ def check():
         control.zero_grad(set_to_none=True)
         for p, q in pairs:
             assert p._expert_view.grad is None
-            assert torch.equal(p._expert_view, q.bfloat16())
-            local = torch.randn_like(p, dtype=torch.bfloat16) * .001
+            assert torch.equal(p._expert_view, q.to(dtype))
+            local = torch.randn_like(p, dtype=dtype) * .001
             peer = torch.randn_like(local) * .001
             local[:8].zero_()
             peer[-8:].zero_()
@@ -66,20 +68,21 @@ def check():
             current.step()
         for p, q in pairs:
             assert torch.equal(p, q)
-            assert torch.equal(p._expert_view, q.bfloat16())
+            assert torch.equal(p._expert_view, q.to(dtype))
             assert opt.state[p].keys() == control.state[q].keys()
             if "v" in control.state[q]:
                 assert torch.equal(opt.state[p]["v"], control.state[q]["v"])
             other = p.detach().clone()
             dist.broadcast(other, src=0)
             assert torch.equal(p, other)
-        print(f"Rank {rank} update {i + 1}/3 matched weights, views and velocity exactly", flush=True)
+        print(f"Rank {rank} {dtype} update {i + 1}/3 matched weights, views and velocity exactly", flush=True)
 
 
 if __name__ == "__main__":
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     dist.init_process_group("nccl", device_id=torch.device("cuda", torch.cuda.current_device()))
     try:
-        check()
+        check(False)
+        check(True)
     finally:
         dist.destroy_process_group()
