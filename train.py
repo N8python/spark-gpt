@@ -27,9 +27,8 @@ stock-exportable Qwen3-MoE feed-forward layers, trained with:
   * DDP across Spark nodes via torchrun; packed batches are sharded round-robin by
     rank. Single-process runs need no torchrun.
 
-Defaults are a Chinchilla-optimal 50M run: 50M model (16L / 512d / 4Q+2KV
-heads / head_dim 128 / MLP 1536) on 1B fineweb tokens (~72k tok/s single
-node = ~4h; ~140k tok/s on both Sparks = ~2h).
+The default 50M model (16L / 512d / 4Q+2KV heads / head_dim 128 / MLP 1536)
+trains on 1B FineWeb tokens. See benchmark.py for fixed-weight comparisons.
 The same hparams transfer to any width in the family (fix head_dim=128,
 kv = heads/2, MLP = 3*dim); the Qwen3-0.6B shape (440.7M params) is:
 
@@ -3801,48 +3800,58 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
             offset += batch_size
         return stacked
 
-    def _queue_expert_grads(self, params, rank):
-        # Use the same layer ownership as ordinary sharded Muon. Both ranks
-        # send the peer's half and keep only the gradients needed for their
-        # own orthogonalizations. Queue all transfers before the first wait.
-        half = len(params) // 2
-        peer = 1 - rank
-        for i in range(half):
-            local, remote = params[i + rank * half], params[i + peer * half]
-            send = remote._expert_view.grad
-            recv = torch.empty_like(send)
-            reqs = dist.batch_isend_irecv([
-                dist.P2POp(dist.isend, send, peer),
-                dist.P2POp(dist.irecv, recv, peer),
-            ])
-            yield local, remote, recv, reqs
+    @staticmethod
+    def _exchange(send, recv, peer):
+        return dist.batch_isend_irecv([
+            dist.P2POp(dist.isend, send, peer),
+            dist.P2POp(dist.irecv, recv, peer),
+        ])
 
-    def _step_expert_shards(self, group, jobs, rank, pending):
-        # Stream one bank at a time. The fused first pass adds the two
-        # local gradients in FP32 before updating the FP32 momentum.
+    def _request_expert_grad(self, pair, peer):
+        send = pair[1]._expert_view.grad
+        recv = torch.empty_like(send)
+        return recv, self._exchange(send, recv, peer)
+
+    def _finish_muon(self, entry):
+        reqs, slices, lr, _keepalive = entry
+        for req in reqs:
+            req.wait()
+        for items, sizes, buf in slices:
+            _apply_bf16_update(buf, self._param_ptrs(items, sizes), -lr)
+
+    def _step_expert_shards(self, group, pairs, jobs, rank, pending):
+        # Keep the transfers ahead of the compute without retaining three
+        # extra half-model buffers until the end of the optimizer step.
         peer = 1 - rank
-        for p, remote, recv, reqs in jobs:
+        depth = len(jobs)
+        for i, (p, remote) in enumerate(pairs):
+            recv, reqs = jobs.pop(0)
+            if i + depth < len(pairs):
+                jobs.append(self._request_expert_grad(pairs[i + depth], peer))
             g = p._expert_view.grad
             batch, rows, cols = p.shape
             lr = group["lr"] * max(1, rows / cols) ** 0.5
             state = self.state[p]
             if "v" not in state:
                 state["v"] = torch.zeros_like(p)
-            staged = torch.empty_like(g, dtype=torch.bfloat16)
             for req in reqs:
                 req.wait()
+            # Each lane reads its peer value exactly once before writing the
+            # staged Nesterov value. FP8 training exchanges FP32 gradients.
+            staged = recv if recv.dtype == torch.bfloat16 else torch.empty_like(g, dtype=torch.bfloat16)
             _momentum_stage(g, state["v"], staged, group["momentum"], recv)
             ptrs = self._param_ptrs([(p, None, None)], [batch])
             out = _newtonschulz5_batched(
                 staged, steps=group["ns_steps"], update=(ptrs, -lr, (cols, 1)),
                 write_out=True, polar_express=group.get("polar_express", False),
             )
-            other = torch.empty_like(out)
-            handles = dist.batch_isend_irecv([
-                dist.P2POp(dist.isend, out, peer),
-                dist.P2POp(dist.irecv, other, peer),
-            ])
+            # Odd NS iteration counts leave the input buffer free. Reuse
+            # it for the peer update only when it doesn't alias the send.
+            other = staged if staged.data_ptr() != out.data_ptr() else torch.empty_like(out)
+            handles = self._exchange(out, other, peer)
             pending.append((handles, [([(remote, None, None)], [batch], other)], lr, out))
+            if len(pending) > depth:
+                self._finish_muon(pending.pop(0))
 
     def _muon_group(self, group):
         params = [p for p in group["params"] if p.grad is not None or hasattr(p, "_expert_view")]
@@ -3864,7 +3873,7 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
         pending_muon = []
         pending_normuon = []
 
-        jobs = []
+        pairs = []
         for shape, ps in list(by_shape_raw.items()):
             if not hasattr(ps[0], "_expert_view"):
                 continue
@@ -3875,7 +3884,18 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                     or not 0.5 < group["momentum"] <= 1
                     or any(p._expert_view.grad is None for p in ps)):
                 raise RuntimeError("Incompatible optimizer state or missing sharded expert gradient")
-            jobs.extend(self._queue_expert_grads(ps, rank))
+            # Keep ordinary sharded Muon's contiguous half-layer ownership.
+            half = len(ps) // 2
+            local, remote = ps[:half], ps[half:]
+            pairs.extend(zip(remote, local) if rank else zip(local, remote))
+
+        jobs = []
+        if pairs:
+            # Prefetch before the smaller attention updates. For large banks
+            # keep two gradients in flight. Small ones can share a 96 MiB budget.
+            largest = max(p._expert_view.grad.nbytes for p, _ in pairs)
+            depth = max(2, (96 << 20) // largest)
+            jobs = [self._request_expert_grad(pair, 1 - rank) for pair in pairs[:depth]]
 
         for (ndim, rows, cols), shape_params in by_shape_raw.items():
             batch_sizes = [1 if ndim == 2 else p.shape[0] for p in shape_params]
@@ -3951,10 +3971,7 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                     peer_items = [(p, None, None) for p in shape_params[peer_start : peer_start + chunk_len]]
                     peer_bs = batch_sizes[peer_start : peer_start + chunk_len]
                     recv_o = torch.empty_like(send_o)
-                    reqs = dist.batch_isend_irecv([
-                        dist.P2POp(dist.isend, send_o, peer),
-                        dist.P2POp(dist.irecv, recv_o, peer),
-                    ])
+                    reqs = self._exchange(send_o, recv_o, peer)
                     pending_muon.append((reqs, [(peer_items, peer_bs, recv_o)], lr, send_o))
                 else:
                     all_o = torch.empty((world_size, *send_o.shape), device=send_o.device, dtype=send_o.dtype)
@@ -4005,13 +4022,10 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                 alpha=-lr,
             )
 
-        self._step_expert_shards(group, jobs, rank, pending_muon)
-        # Finish overlapped peer update exchanges and apply peer shards
-        for reqs, slices, lr, _keepalive in pending_muon:
-            for req in reqs:
-                req.wait()
-            for peer_items, peer_bs, buf in slices:
-                _apply_bf16_update(buf, self._param_ptrs(peer_items, peer_bs), -lr)
+        self._step_expert_shards(group, pairs, jobs, rank, pending_muon)
+        # Finish overlapped peer update exchanges and apply peer shards.
+        for entry in pending_muon:
+            self._finish_muon(entry)
         for reqs, slices, lr, _keepalive in pending_normuon:
             for req in reqs:
                 req.wait()

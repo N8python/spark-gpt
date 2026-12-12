@@ -27,7 +27,9 @@ def check(fp8):
     rank = dist.get_rank()
     assert dist.get_world_size() == 2
     config = train.ModelConfig(num_hidden_layers=4, hidden_size=256, num_attention_heads=2,
-                               num_key_value_heads=1, num_experts=32, moe_intermediate_size=256)
+                               num_key_value_heads=1, num_experts=128, moe_intermediate_size=256)
+    # Four pairs of banks exceed the gradient prefetch budget with either
+    # dtype, so both the rolling exchanges and the final drain run.
     # Different initial weights verify that the FP32 masters are still
     # synchronized by DDP before taking BF16 copies.
     torch.manual_seed(417 + rank)
@@ -65,6 +67,8 @@ def check(fp8):
             q.grad = (local.float() + peer.float()) * .5
         for current in (opt, control):
             current.param_groups[0]["lr"] = .004 / (1 + i)
+            # Even NS counts leave the result in the staging buffer.
+            current.param_groups[0]["ns_steps"] = 4 if i == 2 else 5
             current.step()
         for p, q in pairs:
             assert torch.equal(p, q)
