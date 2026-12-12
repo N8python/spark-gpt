@@ -9,6 +9,25 @@ import train
 
 @unittest.skipUnless(train.triton is not None and torch.cuda.is_available(), "CUDA + Triton")
 class TrainingFastPathsTest(unittest.TestCase):
+    def test_direct_expert_allocation_preserves_mup_and_buffers(self):
+        cfg = train.ModelConfig(hidden_size=128, num_attention_heads=2,
+                                num_key_value_heads=1, head_dim=64, num_experts=8,
+                                moe_intermediate_size=96, num_hidden_layers=2,
+                                mlp_only_layers=(0,))
+
+        def initialized(direct):
+            torch.manual_seed(722)
+            model = train.ByteLM(cfg)
+            model = train._place_new_model(model, torch.device("cuda")) if direct else model.cuda()
+            train.apply_mup_init(model, base_dim=256, emb_std=.02, hidden_std=.02)
+            return {**dict(model.named_parameters()), **dict(model.named_buffers())}
+
+        old, new = initialized(False), initialized(True)
+        self.assertEqual(old.keys(), new.keys())
+        for name, expected in old.items():
+            with self.subTest(name=name):
+                torch.testing.assert_close(new[name], expected, atol=0, rtol=0)
+
     def test_symmetric_muon_products_are_bit_exact(self):
         # Include an odd number of tiles, a non-contiguous input, and the
         # 64-column tail allowed by _bmm_epilogue_supported.

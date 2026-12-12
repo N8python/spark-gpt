@@ -67,18 +67,6 @@ def gradient_stats(reference, model):
     return out
 
 
-def cuda_model(mod, cfg):
-    # Packed expert parameters are uninitialized until the muP reset or
-    # load_state_dict below. Skip copying gigabytes of empty CPU storage.
-    model = mod.ByteLM(cfg)
-    for bank in model.modules():
-        if isinstance(bank, mod.Experts):
-            for name in ("gate_up_proj", "down_proj"):
-                param = getattr(bank, name)
-                setattr(bank, name, torch.nn.Parameter(torch.empty_like(param, device="cuda")))
-    return model.cuda()
-
-
 def compare(args, rank, world):
     print(f"Rank {rank}/{world} loading fixed inputs from {args.data}", flush=True)
     spec = importlib.util.spec_from_file_location("reference_train", args.reference)
@@ -108,7 +96,7 @@ def compare(args, rank, world):
         # Holding a full extra FP32 model throughout the timed step costs
         # another 18 GiB at 256 experts with width 768.
         torch.manual_seed(9824)
-        model = cuda_model(mod, mod.ModelConfig(**config))
+        model = train._place_new_model(mod.ByteLM(mod.ModelConfig(**config)), torch.device("cuda"))
         base.apply_mup_init(model, base_dim=256, emb_std=.02, hidden_std=.02)
         with torch.no_grad():
             model.lm_head.weight.normal_(0, .02)

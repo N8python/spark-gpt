@@ -106,6 +106,7 @@ import random
 import sys
 import threading
 import time
+import zipfile
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -3306,6 +3307,23 @@ def enable_triton_gemm_autotune() -> None:
 # --------------------------------------------------------------------------- #
 # muP: init + per-group lrs
 # --------------------------------------------------------------------------- #
+def _place_new_model(model, device):
+    """Place a fresh ByteLM immediately before apply_mup_init.
+
+    Expert matrices are empty until muP initialization. Allocate them in
+    place on the target device instead of copying uninitialized CPU storage
+    (36 GiB for 512 experts of width 768). Preserve initialized buffers,
+    including FP8 metadata, and the CPU-generated RoPE tables.
+    """
+    for layer in model.layers:
+        if layer.is_sparse:
+            bank = layer.mlp.experts
+            for name in ("gate_up_proj", "down_proj"):
+                p = getattr(bank, name)
+                setattr(bank, name, nn.Parameter(torch.empty_like(p, device=device)))
+    return model.to(device)
+
+
 def apply_mup_init(
     model: ByteLM,
     *,
@@ -5092,7 +5110,7 @@ def main() -> None:
         norm_topk_prob=args.norm_topk_prob,
         router_aux_loss_coef=args.router_aux_loss_coef,
     )
-    model = ByteLM(config).to(device)
+    model = _place_new_model(ByteLM(config), device)
     mup_summary = apply_mup_init(model, base_dim=args.mup_base_dim,
                                  emb_std=args.mup_emb_std, hidden_std=args.mup_hidden_std,
                                  router_std=args.router_init_std)
@@ -5307,7 +5325,15 @@ def main() -> None:
     if train_cache is not None:  # jsonl fingerprints stay as they were (old checkpoints resume)
         fingerprint["train_cache"] = train_cache
 
+    def release_export_memory():
+        # Saving can stage a full FP32 model on the host. On GB10 the CPU
+        # and GPU share RAM, so return unused pages for multi-GiB checkpoints.
+        if expert_param_count >= 2**30:
+            optimizer.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+
     def save_resumable(step: int):
+        release_export_memory()
         torch.save({
             "model": raw_model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -5323,7 +5349,10 @@ def main() -> None:
         ckpts = sorted(run_dir.glob("ckpt_step*.pt"))
         ckpts = [p for p in ckpts if not p.stem.endswith("_unfused")]
         if ckpts:
-            ckpt = torch.load(ckpts[-1], map_location="cpu", weights_only=True)
+            # Avoid another resident CPU copy of the entire model and
+            # momentum. Legacy, non-zip torch.save files cannot be mapped.
+            ckpt = torch.load(ckpts[-1], map_location="cpu", weights_only=True,
+                              mmap=zipfile.is_zipfile(ckpts[-1]))
             if ckpt["fingerprint"] != fingerprint:
                 raise ValueError(f"resume fingerprint mismatch: ckpt {ckpt['fingerprint']} "
                                  f"vs current {fingerprint}")
@@ -5331,6 +5360,7 @@ def main() -> None:
             optimizer.load_state_dict(ckpt["optimizer"])
             scheduler.load_state_dict(ckpt["scheduler"])
             start_step = ckpt["step"]
+            del ckpt
             if is_main:
                 print(json.dumps({"event": "resume", "from": str(ckpts[-1]),
                                   "step": start_step}), flush=True)
@@ -5567,6 +5597,7 @@ def main() -> None:
     if is_main:
         metrics_file.close()
         if args.save_final:
+            release_export_memory()
             torch.save(raw_model.state_dict(), run_dir / "model_final.pt")
             export_hf(raw_model, run_dir / "hf", tokenizer)
         (run_dir / "summary.json").write_text(json.dumps(finished, indent=2), encoding="utf-8")

@@ -5,6 +5,8 @@ PYTHONPATH=. when running this file under tests/. No dataset needed.
 """
 import argparse
 import os
+import tempfile
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -33,7 +35,7 @@ def check(fp8):
     # Different initial weights verify that the FP32 masters are still
     # synchronized by DDP before taking BF16 copies.
     torch.manual_seed(417 + rank)
-    raw = train.ByteLM(config).cuda()
+    raw = train._place_new_model(train.ByteLM(config), torch.device("cuda"))
     train.apply_mup_init(raw, base_dim=256, emb_std=.02, hidden_std=.02)
     ddp = train._wrap_ddp(raw, shard_muon=True, normuon=False, momentum=.95)
     ref = train.ByteLM(config).cuda()
@@ -45,13 +47,19 @@ def check(fp8):
     torch.manual_seed(832)
     for i in range(3):
         if i == 1:
-            # Reload model and optimizer as the trainer does on resume.
-            for p, _ in pairs:
-                p._expert_view.detach().zero_()
-            raw.load_state_dict(ref.state_dict(), strict=True)
-            restored = optimizer(ddp)
-            restored.load_state_dict(opt.state_dict())
-            opt = restored
+            # Read the same on-disk state the trainer consumes on resume.
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "resume.pt"
+                torch.save({"model": raw.state_dict(), "optimizer": opt.state_dict()}, path)
+                for p, _ in pairs:
+                    p.zero_()
+                    p._expert_view.detach().zero_()
+                checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+                raw.load_state_dict(checkpoint["model"], strict=True)
+                restored = optimizer(ddp)
+                restored.load_state_dict(checkpoint["optimizer"])
+                opt = restored
+                del checkpoint
         opt.zero_grad(set_to_none=True)
         control.zero_grad(set_to_none=True)
         for p, q in pairs:
