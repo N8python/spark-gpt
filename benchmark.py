@@ -32,7 +32,7 @@ def arguments():
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--no-optimizer", action="store_true", help="time only forward and backward")
     p.add_argument("--gpu-snapshots", action="store_true",
-                   help="avoid slow CPU copies for large models on unified memory systems")
+                   help="keep reference gradients on the GPU to avoid CPU copies")
     p.add_argument("--fp8", action="store_true", help="also compare the opt-in FP8 MLP to BF16")
     args = p.parse_args()
     if min(args.tokens, args.layers, args.top_k, args.repeats) < 1:
@@ -100,26 +100,25 @@ def compare(args, rank, world):
     tokens = count.item()
     config = dict(num_hidden_layers=args.layers, num_experts=args.experts,
                   num_experts_per_tok=args.top_k, moe_intermediate_size=args.intermediate)
-    torch.manual_seed(9824)
-    initial = cuda_model(base, base.ModelConfig(**config))
-    base.apply_mup_init(initial, base_dim=256, emb_std=.02, hidden_std=.02)
-    with torch.no_grad():
-        initial.lm_head.weight.normal_(0, .02)
-    weights = (initial if args.gpu_snapshots else initial.cpu()).state_dict()
-    del initial
+
+    def initialize(mod):
+        # The same seed and reference initializer reproduce every weight.
+        # Holding a full extra FP32 model throughout the timed step costs
+        # another 18 GiB at 256 experts with width 768.
+        torch.manual_seed(9824)
+        model = cuda_model(mod, mod.ModelConfig(**config))
+        base.apply_mup_init(model, base_dim=256, emb_std=.02, hidden_std=.02)
+        with torch.no_grad():
+            model.lm_head.weight.normal_(0, .02)
+        return model
+
     reference = {}
 
     def trial(label, mod, fp8):
         mod.FP8_MLP = fp8
-        cfg = mod.ModelConfig(**config)
         print(f"Setting up {label} on rank {rank}", flush=True)
-        if args.gpu_snapshots:
-            raw = cuda_model(mod, cfg)
-            raw.load_state_dict(weights)
-        else:
-            raw = mod.ByteLM(cfg)
-            raw.load_state_dict(weights)
-            raw.cuda()
+        raw = initialize(mod)
+        cfg = raw.config
         mod.enable_triton_gemm_autotune()
         model = raw
         if world == 2 and not args.no_optimizer and hasattr(mod, "_wrap_ddp"):
@@ -179,7 +178,7 @@ def compare(args, rank, world):
         events[-1].record()
         torch.cuda.synchronize()
         # Exclude the benchmark-only snapshots from the model's peak.
-        observer = sum(t.nbytes for d in (weights, reference) for t in d.values() if t.is_cuda)
+        observer = sum(t.nbytes for t in reference.values() if t.is_cuda)
         peak = (torch.cuda.max_memory_allocated() - observer) / 2**30
         times = torch.tensor([[a.elapsed_time(c), a.elapsed_time(b), b.elapsed_time(c)]
                               for a, b, c in zip(events[::2], events[1::2], events[2::2])],
@@ -188,21 +187,35 @@ def compare(args, rank, world):
             dist.all_reduce(nll)
             dist.all_reduce(times, op=dist.ReduceOp.MAX)
         # No work below this point contributes to the timed interval.
+        print(f"{label} checking fixed weights on rank {rank}", flush=True)
+        del run, model
+        if not args.no_optimizer:
+            del opt
+        torch._dynamo.reset()
+        gc.collect()
+        torch.cuda.empty_cache()
+        weights = initialize(base).state_dict()
+        for name, p in raw.named_parameters():
+            if not torch.equal(p, weights[name]):
+                raise RuntimeError(f"{label} changed the fixed weights of {name}")
+        del weights
         for name, p in raw.named_parameters():
             if hasattr(p, "_expert_view"):
-                # The optimizer consumes two BF16 gradients on one owner.
-                # Reconstruct the full FP32 mean outside the timed region.
-                p.grad = p._expert_view.grad.float().mul_(.5)
+                # Reconstruct the gradient mean outside the timed region.
+                # The ownership and nonzero updates are tested separately.
+                view = p._expert_view
+                p.grad = view.grad.float().mul(.5)
                 dist.all_reduce(p.grad)
-                if not torch.equal(p.bfloat16(), p._expert_view):
-                    raise RuntimeError(f"{label} has a stale BF16 copy of {name}")
-            if not torch.equal(weights[name], p.detach().to(weights[name].device)):
-                raise RuntimeError(f"{label} changed the fixed weights of {name}")
+                if not torch.equal(p.to(view.dtype), view):
+                    raise RuntimeError(f"{label} has a stale compute copy of {name}")
         if rank == 0:
             times = times.cpu().numpy()
             duration, body, update = np.median(times, axis=0).tolist()
+            total = sum(p.numel() for p in raw.parameters())
+            expert = sum(p.numel() for p in raw.parameters() if p.ndim == 3)
+            active = total - expert + expert * args.top_k // max(1, args.experts)
             metrics = dict(variant=label, ranks=world, positions=args.tokens * world,
-                           real_tokens=tokens, parameters=sum(p.numel() for p in raw.parameters()),
+                           real_tokens=tokens, parameters=total, active_parameters=active,
                            **config, optimizer=not args.no_optimizer, nll=nll.item() / tokens,
                            step_ms=duration, forward_backward_ms=body, update_ms=update,
                            samples_ms=times[:, 0].tolist(), tokens_per_second=tokens * 1000 / duration,
@@ -211,7 +224,7 @@ def compare(args, rank, world):
             if reference:
                 metrics["gradients"] = gradient_stats(reference, raw)
             else:
-                reference.update({k: p.grad.clone() if args.gpu_snapshots else p.grad.cpu()
+                reference.update({k: p.grad.detach() if args.gpu_snapshots else p.grad.cpu()
                                   for k, p in raw.named_parameters()})
             print("RESULT", json.dumps(metrics, allow_nan=False), flush=True)
 
@@ -220,7 +233,6 @@ def compare(args, rank, world):
         variants.append(("fp8-mlp", train, True))
     for variant in variants:
         trial(*variant)
-        torch._dynamo.reset()
         gc.collect()
         torch.cuda.empty_cache()
 
