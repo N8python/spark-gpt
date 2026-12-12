@@ -184,8 +184,9 @@ torchrun --nnodes 2 --node-rank <0|1> --nproc-per-node 1 \
 ```
 
 Defaults are a 50M model (16 layers / 512 dim / 4Q+2KV heads / head_dim 128)
-on 1B tokens — about 2.3h on one GB10 (~121k tok/s), ~1.3h on two (~218k
-aggregate, ~1.86× single-node). The Qwen3-0.6B shape (440M non-embedding params) is
+on 1B tokens. Earlier training runs took about 2.3h on one GB10 and 1.3h on two.
+See [CHANGES.md](CHANGES.md) for the latest fixed-weight step timings.
+The Qwen3-0.6B shape (440M non-embedding params) is
 `--model-layers 28 --model-dim 1024 --attention-heads 16 --kv-heads 8
 --intermediate-size 3072` — same hyperparameters, muP transfers them.
 
@@ -196,12 +197,34 @@ python train.py --run-name moe_8x2 --save-final \
     --num-experts 8 --num-experts-per-tok 2 --moe-intermediate-size 768
 ```
 
-The dense FFN activates width 1536; top-2 experts of width 768 activate the
-same aggregate FFN width per token. This model has about 164M total parameters
+The dense FFN and two selected experts of width 768 both activate 1,536 FFN
+units per token. This model has about 164M total parameters
 and 50.7M active parameters. `--decoder-sparse-step N` makes every Nth layer
 sparse, while `--mlp-only-layers 0,5` keeps listed zero-based layers dense.
 `--no-norm-topk-prob` is available for experiments, but released Qwen3-MoE
 checkpoints renormalize selected probabilities.
+
+To vary capacity at a fixed active FFN width, keep the product of top-k
+and expert width at 1,536. The size of the expert bank then scales with
+the number of experts divided by top-k. Routing, communication and optimizer
+costs still vary. Active counts include all router weights, both vocabulary
+matrices and the selected experts.
+
+| `--num-experts` | `--num-experts-per-tok` | `--moe-intermediate-size` | Active parameters | Total parameters |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 2 | 768 | 50,683,392 | 163,929,600 |
+| 64 | 2 | 768 | 51,142,144 | 1,221,352,960 |
+| 64 | 8 | 192 | 51,142,144 | 315,383,296 |
+| 128 | 8 | 192 | 51,666,432 | 617,897,472 |
+| 128 | 16 | 96 | 51,666,432 | 315,907,584 |
+| 128 | 2 | 768 | 51,666,432 | 2,429,836,800 |
+| 256 | 2 | 768 | 52,715,008 | 4,846,804,480 |
+| 512 | 2 | 768 | 54,812,160 | 9,680,739,840 |
+
+At 128 experts of width 768, selecting only one keeps the total at
+2,429,836,800 and reduces the active count to 32,792,064. The default
+probability renormalization then makes the selected weight one. This
+changes the router's learning signal. Top-1 is a distinct model choice.
 
 The Qwen3 auxiliary statistic is computed over all sparse layers and real
 (non-filler) tokens. Hard counts are synchronized across DDP ranks, and the
@@ -228,7 +251,9 @@ transfers to any width in the family.
   with the example data) evaluates a fixed held-out set every 5% of training
   and at the end — `val/loss` and `val/bpb` (bits per UTF-8 byte, comparable
   across tokenizers) in wandb, `final_val_loss` / `final_val_bpb` in
-  `summary.json`.
+  `summary.json`. Rank 0 loads the validation data and distributes whole
+  windows once. Each rank keeps its own shard on device. The trainer sums
+  the losses in the original window order, including uneven final shards.
 - `--save-final` writes `model_final.pt` (native fused layout) and
   `checkpoints/<run>/hf/` — the ready-to-load HF directory (periodic saves get
   `hf_step<N>/` twins on rank 0). Dense exports load as `Qwen3ForCausalLM` and
@@ -242,13 +267,105 @@ tok = AutoTokenizer.from_pretrained("checkpoints/my_run/hf")
 
 ## Performance notes (DGX Spark / GB10)
 
+### Measuring a kernel change
+
+[benchmark.py](benchmark.py) compares the current trainer with a saved
+`train.py` on exactly the same parameters and one packed byte-cache window
+per rank. Run the following from the repository root with the cache above.
+The example saves the baseline used for the December 11 optimizations.
+
+```bash
+ref_dir=$(mktemp -d)
+git show b1276a8:train.py > "$ref_dir/reference.py"
+python benchmark.py --reference "$ref_dir/reference.py"
+python benchmark.py --reference "$ref_dir/reference.py" --experts 8 --top-k 2
+python benchmark.py --reference "$ref_dir/reference.py" --experts 64 --top-k 8
+python benchmark.py --reference "$ref_dir/reference.py" --experts 128 --top-k 2 \
+    --intermediate 768 --gpu-snapshots
+```
+
+For DDP, create the reference file on each machine and replace `python`
+with the same `torchrun` prefix as for training. The default is 16 layers,
+width 512 and 49,152 positions per rank. The benchmark initializes a
+nonzero readout to exercise body gradients. It runs three warmups and
+reports the median of five CUDA event timings. It sets every learning rate
+to zero and checks all parameters afterward. The timings include the forward pass, loss, backward
+pass, optimizer and distributed communication. They exclude packing,
+compilation, logging, validation and saving.
+
+Each `RESULT` line includes the raw step times, real targets per second,
+rank-zero peak tensor allocation, token-weighted negative log-likelihood,
+and gradient comparisons with the baseline. The MoE gradient includes the
+global balancing term. The benchmark regenerates the initial parameters to
+check them exactly after timing. Use `--gpu-snapshots` to hold the reference
+gradients on GPU and skip CPU copies. Peak memory excludes those reference
+gradients. Use `--no-optimizer` to isolate ordinary DDP forward and backward or
+`--fp8` to add a separate lower-precision comparison. These numerical checks
+on a fixed sample do not measure convergence.
+
+For very large expert banks, `--forward-reference` evaluates the reference
+once in eager mode without gradients. It times the candidate as usual and
+reports both losses. It omits the reference speed and gradient comparison.
+With **two** otherwise idle 128 GB Sparks, the following arguments measured
+a 97 GiB peak tensor allocation on rank 0. Leave room for the CUDA runtime,
+compiler, data and host allocations. Checkpoint export needs additional RAM
+and disk space.
+
+```bash
+# Set RANK to 0 or 1 on each machine and MASTER_ADDR to the address of rank 0.
+torchrun --nnodes 2 --node-rank "$RANK" --nproc-per-node 1 \
+    --master-addr "$MASTER_ADDR" --master-port 29500 benchmark.py \
+    --reference "$ref_dir/reference.py" --experts 512 --top-k 2 \
+    --intermediate 768 --forward-reference --repeats 3
+```
+
+### BF16 fast paths
+
+The standard flags enable the GB10 fast paths. At width 512, eligible
+blocks recompute the gate and up projections inside the down-projection
+backward pass. This saves two activation matrices per block. The optimizer
+computes one triangle of each symmetric Newton–Schulz product and processes
+large expert stacks in groups that fit in cache. For two query heads per
+key/value head, attention shares the key and value tiles between the two
+queries in both forward and query backward.
+
+With two ranks and sharded Muon, each rank owns half the compatible expert
+layers. The two ranks exchange local gradients only for the matrices the
+peer optimizes. The owner forms the mean in FP32 during the momentum update,
+then sends its BF16 orthogonalized update to the other rank. Both apply the
+same update to their FP32 master weights. The optimizer refreshes the
+BF16 compute copies in the same pass. It limits how many transfers can be
+in flight and reuses the receive buffers during the update. BF16 experts
+exchange BF16 gradients. The optional FP8 MLP uses FP32 gradients and
+exchanges them at full precision. The normal checkpoint format and layer
+ownership are unchanged. Save and resume each rank's own optimizer
+state. `--no-shard-muon` disables this path. NorMuon, odd numbers of expert
+layers and small banks use the usual DDP gradient reduction.
+
+The trainer allocates uninitialized expert matrices directly on the device
+before the muP reset. On resume it memory-maps standard PyTorch checkpoints
+to avoid holding an additional CPU copy of the model and momentum.
+
+The benchmark reconstructs the full gradient for comparison after timing.
+Run `tests/ddp_experts.py` under two-rank `torchrun` with `PYTHONPATH=.` to
+compare nonzero optimizer updates against the standard reduction and
+exercise on-disk checkpoint reload without a training dataset.
+
+For high top-k, the expert kernels group work by the actual token locations
+in each tile. Eligible projections accumulate BF16 expert results in FP32
+directly in token order. Atomic summation can change the last rounding bit.
+The ordered reduction remains available via
+`torch.use_deterministic_algorithms(True)` and is used during ordinary BF16
+validation. FP8 remains a separate option.
+
+### Configuration and earlier measurements
+
 Hard-won facts, also documented in the train.py docstring: keep
 `torch.compile` on mode `default` (`reduce-overhead`'s CUDA-graph pools OOM
 unified memory; `max-autotune` never actually tried Triton GEMMs on the 48-SM
 GB10 because of inductor's 68-SM gate — `--autotune-gemm`, on by default,
 bypasses that gate and lets inductor pick Triton or cuBLAS per GEMM shape),
-fp8 matmuls are a net loss below ~2048 hidden dim (dynamic-scaling casts are
-bandwidth-bound), and always set
+separate dynamic FP8 casts are bandwidth-bound on narrow layers, and always set
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. The dense MLP and the
 MoE experts run on hand-written Triton grouped GEMMs with the SwiGLU fused
 into the epilogue (`--fused-swiglu`, on by default; `torch._grouped_mm` is a
@@ -277,7 +394,7 @@ Single-GB10 comparison on the same checksum-pinned FineWeb stream (`seed=0`,
 steady window tok/s over the second half of the run), before and after the
 2026-08-23, 2026-09-30 and 2026-10-01 kernel work (see [CHANGES.md](CHANGES.md)):
 
-| Model | Total params | Active params | Window tok/s @ `40096c0` | @ `cbb60d6` (08-23) | Window tok/s now | Peak allocation |
+| Model | Total params | Active params | Window tok/s @ `40096c0` | @ `cbb60d6` (08-23) | Window tok/s (2026-10-01) | Peak allocation |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Dense 16L/512d/MLP1536 | 50,617,856 | 50,617,856 | 83.7k | 96.8k-99.6k | **122.6k-123.0k** | 12.5 GiB |
 | MoE 8 experts/top-2/I768 | 163,929,600 | 50,683,392 | 59.3k | 72.4k-74.9k | **87.7k** | 17.4 GiB |
@@ -307,7 +424,7 @@ fp8 (e4m3 / e5m2, delayed per-tensor scaling, fp32 master weights, bf16
 validation): 50M 122.8k -> 140.4k tok/s (+14%), 0.6B 17.5k -> 19.6k (+12%),
 and ~25% less peak memory; MoE experts likewise (8x2 default 87.7k -> 95.3k,
 +9%). It changes numerics, so it is off by
-default; on a matched full 1B-token run it tracks bf16 on held-out loss
+default. In a previous matched full 1B-token run it tracks bf16 on held-out loss
 (0.7720 vs 0.7715) in 13% less training time. The gradient tensors keep 12
 binades of headroom under their delayed scales, so gradient spikes are stored
 rather than clipped. Details in [CHANGES.md](CHANGES.md).

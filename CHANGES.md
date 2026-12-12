@@ -1,5 +1,57 @@
 # Changes
 
+## 2026-12-11 — BF16 dense and routed training on two GB10s
+
+The dense path fuses the down-projection gradient with SwiGLU and recomputes
+narrow gates in backward. Paired query heads share key and value tiles.
+Expert kernels read original token rows directly and reuse their intermediate
+products for the router gradient. At high top-k, tiles run in token order
+and eligible projections accumulate directly into FP32 token outputs.
+
+Muon reuses symmetric products and groups matrices to fit in cache. With
+two ranks, compatible expert layers exchange local gradients in their native
+dtype and combine them in FP32 on the owning rank. The ranks exchange BF16
+updates and refresh their FP32 masters and BF16 copies together. The number
+of outstanding transfers is bounded for large banks. Validation distributes
+whole windows and sums the losses in their original order.
+
+### Fixed-weight step throughput
+
+[benchmark.py](benchmark.py) compared the BF16 implementation at each
+milestone with `b1276a8` on two GB10s. Each 16-layer model used width 512,
+a 259-token vocabulary, and the same packed windows with 95,853 real
+targets across 98,304 positions. The timings include forward, loss, backward,
+communication and the zero-learning-rate optimizer step. They exclude
+compilation, data packing, validation, logging and checkpoints. Rates are
+medians of three or five CUDA-event samples after three warmups, using
+the slower rank for each sample. Peak allocation is for rank 0, excluding
+reference snapshots.
+
+| Model | Expert width | Before, tok/s | After, tok/s | Gain | Peak GiB before → after | Revision |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Dense | — | 238,918 | 257,828 | +7.9% | 12.4 → 8.0 | `bb2644a` |
+| 8×2 | 768 | 170,623 | 198,369 | +16.3% | 17.7 → 9.7 | `cb208bf` |
+| 64×8 | 192 | 93,068 | 155,456 | +67.0% | 29.4 → 11.1 | `736e3b3` |
+| 128×8 | 192 | 76,808 | 128,483 | +67.3% | 33.2 → 13.8 | `cddf4d7` |
+| 128×16 | 96 | 59,885 | 137,553 | +129.7% | 43.0 → 11.4 | `736e3b3` |
+| 64×2 | 768 | 90,072 | 129,599 | +43.9% | 29.7 → 17.8 | `e9f3a85` |
+| 128×2 | 768 | 55,901 | 91,197 | +63.1% | 43.4 → 27.1 | `884a433` |
+| 256×2 | 768 | 31,456 | 57,691 | +83.4% | 71.0 → 48.6 | `736e3b3` |
+| 512×2 | 768 | — | 28,235 | — | 97.0 only | `e9f3a85` |
+| 128×1 | 768 | 60,099 | 102,852 | +71.1% | 38.5 → 29.8 | `b70c12d` |
+
+On these inputs, the 16-layer BF16 comparisons with a timed baseline had
+relative full-gradient L2 differences of at most 0.152%. Absolute NLL
+differences were below 0.000063 nats per target. For 512×2, only the
+reference forward pass was run at full depth. The two-layer 512×2 check
+had a 0.036% relative gradient difference. These are numerical comparisons
+at fixed weights. Convergence and quality across architectures remain untested.
+
+The opt-in FP8 MLP reached 283,980 tok/s on dense and 202,015 tok/s on
+8×2, with relative gradient differences from the original BF16 implementation
+of 2.44% and 1.08%. BF16 remains the default. See the
+[benchmark instructions](README.md#measuring-a-kernel-change) for the commands.
+
 ## 2026-12-07 — Polar Express Newton-Schulz coefficients (`--polar-express`)
 
 - **`--polar-express`** (off by default) swaps the fixed 5-step Newton-Schulz
